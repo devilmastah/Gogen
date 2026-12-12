@@ -349,8 +349,7 @@ func (e *Executor) readWithRegexSearch(secure string, offset, limit int, search 
 		return "", err
 	}
 	defer f.Close()
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 64*1024), 10*1024*1024)
+	sc := newTextScanner(f)
 
 	var ring []string
 	if ctxBefore > 0 {
@@ -484,8 +483,7 @@ func (e *Executor) readWithLineRange(secure string, offset, limit int, lineNumbe
 	}
 	defer f.Close()
 
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 64*1024), 10*1024*1024)
+	scanner := newTextScanner(f)
 
 	var selected []string
 	lineNum := 0
@@ -601,7 +599,7 @@ func (e *Executor) WriteFile(path string, content string) error {
 	if !os.IsNotExist(err) {
 		return err
 	}
-	return ioutil.WriteFileAtomic(secure, []byte(content), defaultFilePerm)
+	return ioutil.WriteFileAtomic(secure, []byte(e.newFileContent(secure, content)), defaultFilePerm)
 }
 
 // OverwriteFile creates or overwrites a file under the working directory.
@@ -958,35 +956,17 @@ func (e *Executor) ReplaceInFile(path string, search string, replace string, rep
 		return "", err
 	}
 
-	text := string(content)
-	count := strings.Count(text, search)
-	if count == 0 {
-		// Diagnose the miss: report the closest file line so the model can
-		// fix its search block (a typo or stale block from a previous read)
-		// in one retry instead of guessing.
-		return "", notFoundError(text, search)
+	newContent, count, err := replaceText(string(content), search, replace, replaceAll)
+	if err != nil {
+		return "", err
 	}
-	if !replaceAll && count > 1 {
-		// Unique-match by default (mirrors Claude Code / dsh): replacing the
-		// first of N occurrences silently would be a wrong-edit gamble.
-		return "", fmt.Errorf("search string appears %d times; set replace_all=true to replace all occurrences, or include more surrounding context so the match is unique", count)
-	}
-
-	if replaceAll {
-		newContent := strings.ReplaceAll(text, search, replace)
-		if err := ioutil.WriteFileAtomic(secure, []byte(newContent), defaultFilePerm); err != nil {
-			return "", err
-		}
-		msg := fmt.Sprintf("File updated successfully (%d occurrences replaced)", count)
-		return e.AppendSyntaxCheck(msg, path), nil
-	}
-
-	idx := strings.Index(text, search)
-	newContent := text[:idx] + replace + text[idx+len(search):]
 	if err := ioutil.WriteFileAtomic(secure, []byte(newContent), defaultFilePerm); err != nil {
 		return "", err
 	}
 	msg := "File updated successfully (1 occurrence replaced)"
+	if replaceAll {
+		msg = fmt.Sprintf("File updated successfully (%d occurrences replaced)", count)
+	}
 	return e.AppendSyntaxCheck(msg, path), nil
 }
 

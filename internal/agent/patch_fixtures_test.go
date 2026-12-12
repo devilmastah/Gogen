@@ -17,8 +17,7 @@ import (
 // regression net for the parseUnifiedDiff state-machine refactor and any
 // future LLM-output parsing change.
 //
-// normalizeEOL maps CRLF and bare CR to LF, matching the normalization
-// splitLinesPreserveTrailing applies to original file contents.
+// normalizeEOL makes fixture comparison independent of checkout convention.
 func normalizeEOL(s string) string {
 	s = strings.ReplaceAll(s, "\r\n", "\n")
 	return strings.ReplaceAll(s, "\r", "\n")
@@ -70,7 +69,7 @@ func TestPatchFixtures(t *testing.T) {
 				}
 				var orig []string
 				origTrailing := true
-				origEOL := "\n"
+				origEOL := patchEndings{uniform: "\n"}
 				if oldPath != "/dev/null" {
 					origB, err := os.ReadFile(filepath.Join(dir, "orig", filepath.FromSlash(oldPath)))
 					if err != nil {
@@ -79,7 +78,7 @@ func TestPatchFixtures(t *testing.T) {
 					origTrailing = strings.HasSuffix(string(origB), "\n")
 					orig, origEOL = splitLinesPreserveTrailing(string(origB))
 				}
-				got, outNoNewline, _, err := applyPatchHunks(orig, pf.hunks, true, origTrailing)
+				got, outNoNewline, _, err := origEOL.applyPatchHunks(orig, pf.hunks, true, origTrailing)
 				if err != nil {
 					t.Fatalf("%s: applyPatchHunks: %v", pf.newName, err)
 				}

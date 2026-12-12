@@ -7,6 +7,11 @@ import (
 	"testing"
 )
 
+// Line-only patch tests don't need a per-line ending map.
+func applyPatchHunks(original []string, hunks []patchHunk, fuzzy, trailing bool) ([]string, bool, []string, error) {
+	return (&patchEndings{uniform: "\n"}).applyPatchHunks(original, hunks, fuzzy, trailing)
+}
+
 // TestPatchFilePreservesCRLF is the B13 line-ending regression: a one-line
 // patch to a CRLF checkout used to rewrite EVERY line ending in the file (the
 // pre-image was split after normalizing CRLF to LF and joined back with "\n"),
@@ -73,12 +78,14 @@ func TestSplitJoinRoundTripsLineEndings(t *testing.T) {
 		{"crlf", "a\r\nb\r\n", "\r\n", []string{"a", "b"}},
 		{"crlf no trailing newline", "a\r\nb", "\r\n", []string{"a", "b"}},
 		{"bare cr is content", "a\rb\n", "\n", []string{"a\rb"}},
+		{"bare cr at EOF", "a\r\nb\r", "\r\n", []string{"a", "b\r"}},
+		{"mixed", "a\nb\r\nc\nd", "\n", []string{"a", "b", "c", "d"}},
 		{"empty", "", "\n", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			lines, eol := splitLinesPreserveTrailing(tc.in)
-			if eol != tc.eol {
-				t.Fatalf("eol = %q, want %q", eol, tc.eol)
+			if eol.uniform != tc.eol {
+				t.Fatalf("eol = %q, want %q", eol.uniform, tc.eol)
 			}
 			if len(lines) != len(tc.lines) {
 				t.Fatalf("lines = %#v, want %#v", lines, tc.lines)

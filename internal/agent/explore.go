@@ -417,9 +417,7 @@ func (e *Executor) ReadFiles(paths []string) (string, error) {
 	return out, nil
 }
 
-// readFileContent validates and reads a single file: path boundary, regular
-// file check, per-file size cap, then the raw contents. Mirrors the checks
-// the sequential ReadFiles performed per file.
+// readFileContent gives batched reads the same text view as read_file.
 func (e *Executor) readFileContent(path string) (string, error) {
 	secure, err := e.SecurePath(path)
 	if err != nil {
@@ -439,5 +437,5 @@ func (e *Executor) readFileContent(path string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("%s: %w", path, err)
 	}
-	return string(content), nil
+	return normalizeCRLF(strings.TrimPrefix(string(content), utf8BOM)), nil
 }

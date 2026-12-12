@@ -26,11 +26,16 @@ type patchHunk struct {
 	newLines []string
 	oldCount int // declared line counts from the hunk header
 	newCount int
+	// Keep context identity even when adjacent added/removed lines are equal.
+	contextLines []patchContext
+	oldNoNewline bool
 	// newNoNewline records that the last added line of this hunk carries a
 	// "\ No newline at end of file" marker: the patched file's final line
 	// has no trailing newline when this hunk reaches the end of the file.
 	newNoNewline bool
 }
+
+type patchContext struct{ old, new int }
 
 type patchPlan struct {
 	target     string
@@ -300,20 +305,22 @@ func (e *Executor) planPatch(pf patchFile, fuzzy bool) (patchPlan, string, error
 
 	var original []string
 	originalTrailing := true
-	// eol is the file's dominant line ending, restored on write (see
-	// joinLinesPreserveTrailing): a patch to a CRLF checkout must not rewrite
-	// every line ending in it.
-	eol := "\n"
+	bom := ""
+	endings := patchEndings{uniform: "\n"}
 	if !isCreate {
 		data, err := os.ReadFile(secure)
 		if err != nil {
 			return patchPlan{}, target, fmt.Errorf("read: %w", err)
 		}
-		originalTrailing = strings.HasSuffix(string(data), "\n")
-		original, eol = splitLinesPreserveTrailing(string(data))
+		text := string(data)
+		if strings.HasPrefix(text, utf8BOM) {
+			bom, text = utf8BOM, text[len(utf8BOM):]
+		}
+		originalTrailing = strings.HasSuffix(text, "\n")
+		original, endings = splitLinesPreserveTrailing(text)
 	}
 
-	updated, outNoNewline, shifts, err := applyPatchHunks(original, pf.hunks, fuzzy, originalTrailing)
+	updated, outNoNewline, shifts, err := endings.applyPatchHunks(original, pf.hunks, fuzzy, originalTrailing)
 	if err != nil {
 		// applyPatchHunks failures are context mismatches, ambiguous fuzzy
 		// relocations, or stale line numbers — all stale-diff failures.
@@ -321,14 +328,16 @@ func (e *Executor) planPatch(pf patchFile, fuzzy bool) (patchPlan, string, error
 	}
 
 	label := target + " (validated)"
+	content := bom + joinLinesPreserveTrailing(updated, !outNoNewline, endings)
 	if isCreate {
 		label = target + " (validated create)"
+		content = e.newFileContent(secure, content)
 	}
 
 	return patchPlan{
 		target:     target,
 		secure:     secure,
-		updated:    joinLinesPreserveTrailing(updated, !outNoNewline, eol),
+		updated:    content,
 		create:     isCreate,
 		hunkShifts: shifts,
 	}, label, nil
@@ -583,12 +592,13 @@ func (p *diffParser) handleHunkBodyLine(i int) (patchParseState, error) {
 		// The marker applies to the hunk body line above it: after an added
 		// line it says the new file's final line has no trailing newline;
 		// after a context line it applies to both sides. A marker after a
-		// removed line only describes the old file and does not affect the
-		// patched output.
+		// removed line explicitly permits adding a newline to the new side.
 		if p.hunk != nil && i > 0 {
 			switch prev := p.lines[i-1]; {
 			case strings.HasPrefix(prev, "+"), strings.HasPrefix(prev, " "):
 				p.hunk.newNoNewline = true
+			case strings.HasPrefix(prev, "-"):
+				p.hunk.oldNoNewline = true
 			}
 		}
 		return stateHunkBody, nil
@@ -602,8 +612,7 @@ func (p *diffParser) handleHunkBodyLine(i int) (patchParseState, error) {
 			p.flushHunk()
 			return stateFileHeader, nil
 		}
-		p.hunk.oldLines = append(p.hunk.oldLines, "")
-		p.hunk.newLines = append(p.hunk.newLines, "")
+		p.hunk.addContext("")
 		return stateHunkBody, nil
 	}
 	if err := appendHunkLine(p.hunk, p.lines[i]); err != nil {
@@ -613,9 +622,11 @@ func (p *diffParser) handleHunkBodyLine(i int) (patchParseState, error) {
 }
 
 func parseUnifiedDiff(diff string) ([]patchFile, error) {
-	// Normalize line endings: handle CRLF (Windows) and bare CR (legacy Mac).
-	diff = strings.ReplaceAll(diff, "\r\n", "\n")
-	diff = strings.ReplaceAll(diff, "\r", "\n")
+	// Support legacy all-CR diffs without splitting embedded CR in LF diffs.
+	if !strings.Contains(diff, "\n") {
+		diff = strings.ReplaceAll(diff, "\r", "\n")
+	}
+	diff = normalizeCRLF(diff)
 	lines := strings.Split(diff, "\n")
 	// strings.Split leaves a trailing empty element for newline-terminated input;
 	// that is not a hunk body line.
@@ -647,15 +658,19 @@ func parseUnifiedDiff(diff string) ([]patchFile, error) {
 	return p.files, nil
 }
 
+func (h *patchHunk) addContext(text string) {
+	h.contextLines = append(h.contextLines, patchContext{len(h.oldLines), len(h.newLines)})
+	h.oldLines = append(h.oldLines, text)
+	h.newLines = append(h.newLines, text)
+}
+
 // appendHunkLine appends one unified-diff body line to the hunk: a leading
 // space marks context, "-" a removed line, "+" an added line. Anything else
 // is a malformed hunk line (context lines need a leading space).
 func appendHunkLine(hunk *patchHunk, line string) error {
 	switch line[0] {
 	case ' ':
-		text := line[1:]
-		hunk.oldLines = append(hunk.oldLines, text)
-		hunk.newLines = append(hunk.newLines, text)
+		hunk.addContext(line[1:])
 	case '-':
 		hunk.oldLines = append(hunk.oldLines, line[1:])
 	case '+':
@@ -982,7 +997,7 @@ func parseDiffLineRange(part string) (start, count int, err error) {
 // honored). Only the final output line can lack a newline, so each step
 // re-derives the flag from whichever chunk contributes the final line of
 // the rebuilt output.
-func applyPatchHunks(original []string, hunks []patchHunk, fuzzy bool, originalTrailing bool) (outLines []string, outNoNewline bool, hunkShifts []string, err error) {
+func (endings *patchEndings) applyPatchHunks(original []string, hunks []patchHunk, fuzzy bool, originalTrailing bool) (outLines []string, outNoNewline bool, hunkShifts []string, err error) {
 	out := append([]string(nil), original...)
 	outNoNewline = !originalTrailing
 	lineDelta := 0
@@ -1015,6 +1030,7 @@ func applyPatchHunks(original []string, hunks []patchHunk, fuzzy bool, originalT
 				newOut = append(newOut, out[:start]...)
 				newOut = append(newOut, h.newLines...)
 				newOut = append(newOut, out[start:]...)
+				endings.splice(start, h)
 				if start == len(out) {
 					// Insertion at EOF: the last added line becomes the
 					// file's final line.
@@ -1070,11 +1086,26 @@ func applyPatchHunks(original []string, hunks []patchHunk, fuzzy bool, originalT
 		newOut = append(newOut, out[:start]...)
 		newOut = append(newOut, replacement...)
 		newOut = append(newOut, out[end:]...)
+		// Even a fuzzy match must not change whitespace on context lines.
+		for _, c := range h.contextLines {
+			newOut[start+c.new] = out[start+c.old]
+		}
+		endings.splice(start, h)
 		if end < len(out) {
 			// The tail survives: the file's final line is unchanged.
 		} else if len(replacement) > 0 {
-			// The hunk reaches EOF and supplies the new final line.
-			outNoNewline = h.newNoNewline
+			// Keep an unterminated EOF on ordinary edits. Removing the tail
+			// can expose a terminated context line; appending supplies a new EOF.
+			keepEOF := !h.oldNoNewline
+			if len(h.contextLines) > 0 {
+				last := h.contextLines[len(h.contextLines)-1]
+				if (last.old == n-1) != (last.new == len(replacement)-1) {
+					keepEOF = false
+				}
+			} else if len(replacement) > n && linesEqual(replacement[:n], h.oldLines) {
+				keepEOF = false
+			}
+			outNoNewline = h.newNoNewline || (outNoNewline && keepEOF)
 		} else {
 			// Pure deletion of the file tail: the new final line is
 			// out[start-1], a mid-file line, hence newline-terminated.
@@ -1232,42 +1263,100 @@ func linesEqual(a, b []string) bool {
 	return true
 }
 
-// splitLinesPreserveTrailing splits file content into lines for patch
-// matching and reports the line ending to restore on write.
-//
-// Only "\n" separates lines. A trailing "\r" is stripped from each line so a
-// CRLF checkout still matches the LF-normalized diff, but the ending itself is
-// returned as eol and written back by joinLinesPreserveTrailing — otherwise a
-// one-line patch to a CRLF file rewrote every line ending in it. A BARE "\r"
-// is not a separator: content that uses it (legacy Mac, and embedded \r in
-// strings) stays on one line instead of being silently split into several.
-func splitLinesPreserveTrailing(s string) (lines []string, eol string) {
+// Uniform files need only one separator. For mixed files keep a parallel
+// slice, including a preferred separator for an unterminated final line.
+type patchEndings struct {
+	uniform string
+	mixed   []string
+}
+
+func splitLinesPreserveTrailing(s string) (lines []string, endings patchEndings) {
+	endings.uniform = "\n"
 	if s == "" {
-		return nil, "\n"
-	}
-	eol = "\n"
-	if strings.Contains(s, "\r\n") {
-		eol = "\r\n"
+		return nil, endings
 	}
 	lines = strings.Split(strings.TrimSuffix(s, "\n"), "\n")
+	last := "\n"
 	for i := range lines {
+		if i == len(lines)-1 && !strings.HasSuffix(s, "\n") {
+			if endings.mixed != nil {
+				endings.mixed[i] = last
+			}
+			break
+		}
+		last = "\n"
+		if strings.HasSuffix(lines[i], "\r") {
+			last = "\r\n"
+		}
 		lines[i] = strings.TrimSuffix(lines[i], "\r")
+		if i == 0 {
+			endings.uniform = last
+		} else if endings.mixed == nil && last != endings.uniform {
+			endings.mixed = make([]string, len(lines))
+			for j := range i {
+				endings.mixed[j] = endings.uniform
+			}
+		}
+		if endings.mixed != nil {
+			endings.mixed[i] = last
+		}
 	}
-	return lines, eol
+	return lines, endings
+}
+
+// Use the actual matched position, not the hunk header. Context lines keep
+// their original separators; replacements inherit the corresponding removed
+// line, and insertions inherit their nearest preceding line where possible.
+func (e *patchEndings) splice(start int, h patchHunk) {
+	if e.mixed == nil {
+		return
+	}
+	end := start + len(h.oldLines)
+	out := make([]string, 0, len(e.mixed)-len(h.oldLines)+len(h.newLines))
+	out = append(out, e.mixed[:start]...)
+	old, next := start, 0
+	emit := func(oldEnd, newEnd int) {
+		for next < newEnd {
+			style := e.uniform
+			if old < oldEnd {
+				style = e.mixed[old]
+				old++
+			} else if len(out) > 0 {
+				style = out[len(out)-1]
+			}
+			out = append(out, style)
+			next++
+		}
+	}
+	for _, c := range h.contextLines {
+		emit(start+c.old, c.new)
+		out = append(out, e.mixed[start+c.old])
+		old, next = start+c.old+1, c.new+1
+	}
+	emit(end, len(h.newLines))
+	e.mixed = append(out, e.mixed[end:]...)
 }
 
 // joinLinesPreserveTrailing joins lines, appending a trailing newline only
 // when trailing is true, so files that end without a newline keep that state
 // after patching (matching git apply rather than unconditionally adding one).
-// eol is the file's dominant line ending (splitLinesPreserveTrailing's second
-// result): added lines inherit it, so patching a CRLF file keeps CRLF.
-func joinLinesPreserveTrailing(lines []string, trailing bool, eol string) string {
+func joinLinesPreserveTrailing(lines []string, trailing bool, endings patchEndings) string {
 	if len(lines) == 0 {
 		return ""
 	}
-	s := strings.Join(lines, eol)
+	if endings.mixed != nil {
+		var b strings.Builder
+		for i, line := range lines {
+			b.WriteString(line)
+			if i < len(lines)-1 || trailing {
+				b.WriteString(endings.mixed[i])
+			}
+		}
+		return b.String()
+	}
+	s := strings.Join(lines, endings.uniform)
 	if trailing {
-		s += eol
+		s += endings.uniform
 	}
 	return s
 }
