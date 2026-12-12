@@ -129,8 +129,10 @@ func (s *rewindStreamStub) GenerateResponseStream(ctx context.Context, _ []llm.M
 	return &llm.StreamResult{Content: "done"}, nil
 }
 
-func (s *rewindStreamStub) ModelContextLimit(_ context.Context) (int, error) { return testContextLimit, nil }
-func (s *rewindStreamStub) SetThinkingLevel(string)                          {}
+func (s *rewindStreamStub) ModelContextLimit(_ context.Context) (int, error) {
+	return testContextLimit, nil
+}
+func (s *rewindStreamStub) SetThinkingLevel(string) {}
 func (s *rewindStreamStub) ListModels(_ context.Context) ([]llm.ModelInfo, error) {
 	return nil, nil
 }

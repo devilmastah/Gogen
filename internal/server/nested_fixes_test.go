@@ -434,7 +434,9 @@ func (p *heldProvider) GenerateResponseStream(ctx context.Context, _ []llm.Messa
 	<-p.release // deliberately ignores ctx: the turn outlives the delete drain
 	return nil, ctx.Err()
 }
-func (p *heldProvider) ModelContextLimit(_ context.Context) (int, error) { return testContextLimit, nil }
+func (p *heldProvider) ModelContextLimit(_ context.Context) (int, error) {
+	return testContextLimit, nil
+}
 
 // TestDeleteParentEvictsStuckChild pins the stuck-turn variant of the
 // delete cascade: a background child whose turn outlives the drain (it

@@ -1491,7 +1491,9 @@ func (p *gateProvider) GenerateResponseStream(ctx context.Context, _ []llm.Messa
 	}
 	return &llm.StreamResult{Content: "gated report"}, nil
 }
-func (p *gateProvider) ModelContextLimit(_ context.Context) (int, error) { return testContextLimit, nil }
+func (p *gateProvider) ModelContextLimit(_ context.Context) (int, error) {
+	return testContextLimit, nil
+}
 
 // TestBackgroundSpawnCompletionQueuedUntilParentLive pins the deferred
 // terminal-event delivery: a parent that is orphan-evicted (idle, no viewers)

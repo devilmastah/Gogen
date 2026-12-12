@@ -576,7 +576,7 @@ func (a *Agent) capToolResultsForTurn() bool {
 		// Outside statsMu — this is disk I/O.
 		for i, c := range cands {
 			if !alreadyPartial(c.orig) {
-				removeStaleSpills(previews[i:i+1])
+				removeStaleSpills(previews[i : i+1])
 			}
 		}
 	}

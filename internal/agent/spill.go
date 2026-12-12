@@ -141,7 +141,7 @@ func (a *Agent) capToolResult(tool, result string) string {
 		locator := result[max(0, start):end]
 		if room := limit - len(locator); room > 0 {
 			return contextmgr.TruncateHeadTail(result[:max(0, start)]+result[end:], contextmgr.TruncateHeadTailOptions{
-				HeadBytes: room - room/3, TailBytes: room/3, Marker: locator, ForceMarker: true,
+				HeadBytes: room - room/3, TailBytes: room / 3, Marker: locator, ForceMarker: true,
 			})
 		}
 		return contextmgr.TruncateRuneSafe(locator, limit)

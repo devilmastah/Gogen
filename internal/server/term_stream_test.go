@@ -45,8 +45,10 @@ func (s *termStreamStubProvider) GenerateResponseStream(_ context.Context, _ []l
 	return &llm.StreamResult{Content: "done"}, nil
 }
 
-func (s *termStreamStubProvider) ModelContextLimit(_ context.Context) (int, error) { return testContextLimit, nil }
-func (s *termStreamStubProvider) SetThinkingLevel(string)                          {}
+func (s *termStreamStubProvider) ModelContextLimit(_ context.Context) (int, error) {
+	return testContextLimit, nil
+}
+func (s *termStreamStubProvider) SetThinkingLevel(string) {}
 func (s *termStreamStubProvider) ListModels(_ context.Context) ([]llm.ModelInfo, error) {
 	return nil, nil
 }

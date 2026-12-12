@@ -49,7 +49,9 @@ func (p *probeStreamStub) GenerateResponseStream(_ context.Context, _ []llm.Mess
 	return &llm.StreamResult{Content: "ok", Usage: usage}, nil
 }
 
-func (p *probeStreamStub) ModelContextLimit(_ context.Context) (int, error) { return testContextLimit, nil }
+func (p *probeStreamStub) ModelContextLimit(_ context.Context) (int, error) {
+	return testContextLimit, nil
+}
 func (p *probeStreamStub) ListModels(context.Context) ([]llm.ModelInfo, error) {
 	return []llm.ModelInfo{{ID: "probe", ContextLimit: testContextLimit, Current: true}}, nil
 }

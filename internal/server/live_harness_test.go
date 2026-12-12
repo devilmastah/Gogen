@@ -103,8 +103,10 @@ func (s *liveStreamStub) GenerateResponseStream(ctx context.Context, _ []llm.Mes
 	}
 }
 
-func (s *liveStreamStub) ModelContextLimit(_ context.Context) (int, error) { return testContextLimit, nil }
-func (s *liveStreamStub) SetThinkingLevel(string)                          {}
+func (s *liveStreamStub) ModelContextLimit(_ context.Context) (int, error) {
+	return testContextLimit, nil
+}
+func (s *liveStreamStub) SetThinkingLevel(string) {}
 func (s *liveStreamStub) ListModels(_ context.Context) ([]llm.ModelInfo, error) {
 	return nil, nil
 }

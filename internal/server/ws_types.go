@@ -542,8 +542,8 @@ type WSMessage struct {
 	CommandApproval           string  `json:"commandApproval,omitempty"`
 	CommandSandbox            string  `json:"commandSandbox,omitempty"`
 	CommandIdleTimeoutSecs    int     `json:"commandIdleTimeoutSecs,omitempty"`
-	ContextManagement         string  `json:"contextManagement,omitempty"` // auto | custom | manual
-	ContextOverrides          string  `json:"contextOverrides,omitempty"`  // CSV of pinned budget keys
+	ContextManagement         string  `json:"contextManagement,omitempty"`  // auto | custom | manual
+	ContextOverrides          string  `json:"contextOverrides,omitempty"`   // CSV of pinned budget keys
 	ContextLimitConfig        int     `json:"contextLimitConfig,omitempty"` // 0 = auto (provider resolution)
 	CompactThreshold          float64 `json:"compactThreshold,omitempty"`
 	CompactKeepRecentMessages int     `json:"compactKeepRecentMessages,omitempty"`

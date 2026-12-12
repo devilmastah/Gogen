@@ -8,7 +8,7 @@ func TestNormalizeContextOverrides(t *testing.T) {
 		"":  "",
 		" ": "",
 		all: all,
-		" SMART_COMPACT, compact_threshold,smart_compact ": "compact_threshold,smart_compact",
+		" SMART_COMPACT, compact_threshold,smart_compact ":                           "compact_threshold,smart_compact",
 		"compact_reserve_tokens, max_tool_result_bytes,compact_keep_recent_messages": "compact_keep_recent_messages,max_tool_result_bytes,compact_reserve_tokens",
 	} {
 		if got, err := NormalizeContextOverrides(raw); err != nil || got != want {

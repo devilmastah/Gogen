@@ -93,8 +93,10 @@ func (s *conditionalStub) GenerateResponseStream(ctx context.Context, _ []llm.Me
 	return &llm.StreamResult{Content: "done"}, nil
 }
 
-func (s *conditionalStub) ModelContextLimit(_ context.Context) (int, error) { return testContextLimit, nil }
-func (s *conditionalStub) SetThinkingLevel(string)                          {}
+func (s *conditionalStub) ModelContextLimit(_ context.Context) (int, error) {
+	return testContextLimit, nil
+}
+func (s *conditionalStub) SetThinkingLevel(string) {}
 func (s *conditionalStub) ListModels(_ context.Context) ([]llm.ModelInfo, error) {
 	return nil, nil
 }
