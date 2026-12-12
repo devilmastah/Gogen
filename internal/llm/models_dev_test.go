@@ -2,10 +2,8 @@ package llm
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -45,15 +43,8 @@ func TestLookupModelsDevLimitFromDisk(t *testing.T) {
 			},
 		},
 	}
-	dir := t.TempDir()
-	cache := filepath.Join(dir, "models.json")
-	b, err := json.Marshal(reg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(cache, b, 0o644); err != nil {
-		t.Fatal(err)
-	}
+	cache := filepath.Join(t.TempDir(), "models.json")
+	writeModelsDevRegistry(t, cache, reg)
 
 	p := &OpenAIProvider{
 		profiles:  []*providerProfile{{name: "default", baseURL: "https://opencode.ai/zen/v1/"}},
@@ -112,13 +103,7 @@ func TestLookupModelsDevLegacyOpenCodeSpellings(t *testing.T) {
 				},
 			}
 			cache := filepath.Join(t.TempDir(), "models.json")
-			b, err := json.Marshal(reg)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(cache, b, 0o644); err != nil {
-				t.Fatal(err)
-			}
+			writeModelsDevRegistry(t, cache, reg)
 			p := &OpenAIProvider{
 				profiles:  []*providerProfile{{name: "default", baseURL: "https://opencode.ai/zen/go/v1"}},
 				modelInfo: modelinfo.NewResolver(cache),
@@ -181,13 +166,7 @@ func TestInferOpenCodeEndpointViaInferenceRegistry(t *testing.T) {
 		},
 	}
 	cache := filepath.Join(t.TempDir(), "models.json")
-	b, err := json.Marshal(reg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(cache, b, 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeModelsDevRegistry(t, cache, reg)
 	zen := openai.NewClient()
 	goClient := openai.NewClient()
 	prof := &providerProfile{

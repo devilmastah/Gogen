@@ -63,6 +63,14 @@ func ConfigFileHasSecrets(path string) bool {
 	if cfg.WebAuthToken != "" {
 		return true
 	}
+	// The search backend's API key is a secret row in BOTH settings surfaces
+	// (projectfile/settings.go marks it secret, so an unforced write omits it).
+	// A file that stores only this key must therefore count as secret-bearing,
+	// or the next unforced save (web modal, TUI panel, /save-config) silently
+	// drops it.
+	if cfg.WebSearchAPIKey != "" {
+		return true
+	}
 	if cfg.StatusDisplayToken != "" {
 		return true
 	}

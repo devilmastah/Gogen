@@ -112,6 +112,7 @@ var settings = []setting{
 	{key: "openai_api_key", env: "OPENAI_API_KEY", cfg: "OpenAIKey", file: "OpenAIAPIKey", writer: "OpenAIAPIKey", kind: kString, secret: true},
 	{key: "openai_model", env: "OPENAI_MODEL", cfg: "OpenAIModel", file: "OpenAIModel", writer: "OpenAIModel", kind: kString},
 	{key: "openai_base_url", env: "OPENAI_BASE_URL", cfg: "OpenAIURL", file: "OpenAIBaseURL", writer: "OpenAIBaseURL", kind: kString},
+	{key: "openai_api", env: "OPENAI_API", cfg: "OpenAIAPI", file: "OpenAIAPI", writer: "OpenAIAPI", kind: kString},
 	{key: "working_dir", env: "GOGEN_WORKING_DIR", cfg: "WorkingDir", file: "WorkingDir", writer: "WorkingDir", kind: kString},
 	// The two JSON list settings carry their env override (GOGEN_OPENAI_PROVIDERS,
 	// GOGEN_MCP_SERVERS) inside the bespoke merge, so `env` stays empty here.

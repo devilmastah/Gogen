@@ -613,7 +613,7 @@ func (ws *Workspace) providerProfiles() []llm.ProviderProfile {
 	// The live additional-provider list (ws.OpenAIProviders) is
 	// authoritative — the runtime overlay's OpenAIProviders copy goes stale
 	// (provider_save writes the workspace store, never the overlay).
-	return llm.ProviderProfiles(r.OpenAIKey, r.OpenAIModel, r.OpenAIURL, ws.GetOpenAIProviders())
+	return llm.ProviderProfiles(r.OpenAIKey, r.OpenAIModel, r.OpenAIURL, config.ProviderAPIAuto, ws.GetOpenAIProviders())
 }
 
 // codeIndexConfig is the config a search and the watch read. The runtime

@@ -164,7 +164,7 @@ func (sp *tuiSubagentSpawner) childProvider(parent *agent.Agent) llm.LLMProvider
 		return sp.providerFactory(sp.cfg, parent)
 	}
 	openaiProv := llm.NewOpenAIProviderWithProfiles(
-		llm.ProviderProfiles(sp.cfg.OpenAIKey, sp.cfg.OpenAIModel, sp.cfg.OpenAIURL, sp.cfg.OpenAIProviders),
+		llm.ProviderProfiles(sp.cfg.OpenAIKey, sp.cfg.OpenAIModel, sp.cfg.OpenAIURL, sp.cfg.OpenAIAPI, sp.cfg.OpenAIProviders),
 		sp.cfg.OpenAIModel, parent.WorkingDir, nil)
 	if pp, ok := parent.Provider.(*llm.OpenAIProvider); ok {
 		// Share the parent's per-endpoint catalog cache too: a child must not

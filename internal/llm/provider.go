@@ -2,6 +2,7 @@ package llm
 
 import (
 	"context"
+	"encoding/json"
 	"time"
 )
 
@@ -33,6 +34,10 @@ type Response struct {
 	// differ from the requested alias on router/proxy endpoints such as
 	// OpenCode Zen). Empty when the provider did not report one.
 	Model string
+	// WireItems carries protocol-native round-trip items captured from the
+	// provider (Responses reasoning items), keyed by protocol. Opaque to every
+	// layer but the owning adapter.
+	WireItems map[string][]json.RawMessage
 }
 
 // ToolCall represents a request from the AI to execute a tool.
@@ -133,6 +138,10 @@ type StreamResult struct {
 	// caller can compact before continuing. The result is still the
 	// partial generation; the error is nil so the stream is not retried.
 	BudgetStop bool
+	// WireItems carries protocol-native round-trip items captured from the
+	// provider (Responses reasoning items), keyed by protocol. The agent
+	// copies them onto the assistant Message it appends.
+	WireItems map[string][]json.RawMessage
 }
 
 // ModelInfo describes a model available from the provider endpoint.
@@ -232,6 +241,12 @@ type Message struct {
 	// into ArgsStr. Used to avoid re-stabilizing every message on every
 	// turn. Not serialized — restored messages start as stabilized.
 	ArgsStabilized bool `json:"-"`
+
+	// WireItems holds protocol-native round-trip items captured from the
+	// provider (Responses reasoning items), keyed by protocol. Opaque to
+	// every layer but the owning wire adapter; a model switch to another
+	// protocol ignores foreign entries instead of sending them.
+	WireItems map[string][]json.RawMessage `json:"wireItems,omitempty"`
 }
 
 // ImageInput is one user-supplied image attached to a user message,

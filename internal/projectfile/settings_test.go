@@ -327,6 +327,11 @@ func distinctValue(t *testing.T, cfg config.Config, s setting, mode int) string 
 		if s.key == "code_index_rerank" {
 			return "on"
 		}
+		// openai_api is an enum (validated at parse time): the generic
+		// placeholder is not a dialect.
+		if s.key == "openai_api" {
+			return "responses"
+		}
 		v := "test-" + s.key
 		if v == cur.String() {
 			v += "-2"

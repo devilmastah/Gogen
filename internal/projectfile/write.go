@@ -176,6 +176,7 @@ type configYAML struct {
 	WebSearchBackend      string                        `yaml:"web_search_backend,omitempty"`
 	WebSearchAPIKey       string                        `yaml:"web_search_api_key,omitempty"`
 	WebAllowedDomains     string                        `yaml:"web_allowed_domains,omitempty"`
+	OpenAIAPI             string                        `yaml:"openai_api,omitempty"`
 	WebFetchMode          string                        `yaml:"web_fetch_mode,omitempty"`
 	MCPToolMode           string                        `yaml:"mcp_tool_mode,omitempty"`
 	MCPProbeTimeoutSecs   int                           `yaml:"mcp_probe_timeout_secs,omitempty"`
@@ -191,6 +192,19 @@ type configYAML struct {
 // omitted when it is the default "auto"; the runtime-config / feature-flag
 // options are omitted when they equal their built-in default (the settings
 // table's omitDefault flag, see settings.go).
+// copyModelOverrides returns an independent copy of a per-model override
+// map (nil stays nil).
+func copyModelOverrides(in map[string]config.ModelOverride) map[string]config.ModelOverride {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]config.ModelOverride, len(in))
+	for id, ov := range in {
+		out[id] = ov
+	}
+	return out
+}
+
 func buildConfigYAML(cfg *config.Config, opts WriteOptions) (string, error) {
 	def := config.Defaults()
 	// One loop over the settings table (settings.go): every row that has a
@@ -221,6 +235,7 @@ func buildConfigYAML(cfg *config.Config, opts WriteOptions) (string, error) {
 	// the settings table marks writeSpecial: their persistence needs more
 	// than a value copy, so they are handled here rather than by the
 	// generic loop.
+	out.OpenAIAPI = cfg.OpenAIAPI
 	out.OpenAIProviders = cfg.OpenAIProviders
 	if !opts.IncludeSecrets && len(cfg.OpenAIProviders) > 0 {
 		// Copy without api_key so provider keys are never persisted without
@@ -232,6 +247,10 @@ func buildConfigYAML(cfg *config.Config, opts WriteOptions) (string, error) {
 				Name:    p.Name,
 				BaseURL: p.BaseURL,
 				Model:   p.Model,
+				API:     p.API,
+				// Copy the override map: the source slice shares its entries
+				// with cfg, and the persisted copy must not alias live state.
+				ModelOverrides: copyModelOverrides(p.ModelOverrides),
 				// APIKey intentionally empty: persisted only with --save-config-secrets.
 			}
 		}

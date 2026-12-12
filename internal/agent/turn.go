@@ -373,6 +373,7 @@ func (a *Agent) appendAssistant(h *llm.StreamHandlers, result *llm.StreamResult,
 		ToolCalls:      toolCalls,
 		CreatedAt:      time.Now().Truncate(time.Millisecond),
 		Model:          result.Model,
+		WireItems:      result.WireItems,
 		ArgsStabilized: toolCalls != nil,
 	})
 	a.notifyMessageAppended(h, "assistant")

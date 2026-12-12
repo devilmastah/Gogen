@@ -33,6 +33,59 @@ openai_providers:
 	}
 }
 
+// The per-profile api pin and the per-model override map are part of the
+// provider entry contract (the settings UI's per-model API switcher persists
+// through them).
+func TestParseOpenAIProviderAPIAndOverrides(t *testing.T) {
+	pf, err := ParseContent("GOGEN.md", `---
+openai_providers:
+  - name: anthropic
+    base_url: https://api.anthropic.com
+    api: messages
+    model_overrides:
+      claude-sonnet:
+        api: messages
+      gpt-fallback:
+        api: chat-completions
+        base_url: https://gateway.example/v1
+---
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []OpenAIProviderEntry{{
+		Name:    "anthropic",
+		BaseURL: "https://api.anthropic.com",
+		API:     "messages",
+		ModelOverrides: map[string]ModelOverrideEntry{
+			"claude-sonnet": {API: "messages"},
+			"gpt-fallback":  {API: "chat-completions", BaseURL: "https://gateway.example/v1"},
+		},
+	}}
+	if !reflect.DeepEqual(pf.Config.OpenAIProviders, want) {
+		t.Fatalf("parsed providers = %+v, want %+v", pf.Config.OpenAIProviders, want)
+	}
+}
+
+func TestParseOpenAIProviderAPIValidation(t *testing.T) {
+	tests := []struct {
+		name string
+		yaml string
+	}{
+		{"unknown profile api", "---\nopenai_providers:\n  - name: p\n    api: nonsense\n---\n"},
+		{"unknown override api", "---\nopenai_providers:\n  - name: p\n    model_overrides:\n      m:\n        api: nonsense\n---\n"},
+		{"invalid override base_url", "---\nopenai_providers:\n  - name: p\n    model_overrides:\n      m:\n        base_url: ftp://bad\n---\n"},
+	}
+	for _, tt := range tests {
+		tt := tt
+		t.Run(tt.name, func(t *testing.T) {
+			if _, err := ParseContent("GOGEN.md", tt.yaml); err == nil {
+				t.Fatalf("expected validation error for %q", tt.name)
+			}
+		})
+	}
+}
+
 // An entry without a name decodes without error (empty string), so the
 // validator must reject it explicitly — mirroring validateMCPServers.
 func TestParseOpenAIProvidersRequiresName(t *testing.T) {
@@ -113,6 +166,48 @@ func TestMergeOpenAIProvidersEnvInvalidJSON(t *testing.T) {
 	cfg := Merge(pf, FlagOverrides{})
 	if cfg.OpenAIProviders != nil {
 		t.Fatalf("invalid env should clear the list (MCP semantics), got %+v", cfg.OpenAIProviders)
+	}
+}
+
+// The api pin and per-model overrides survive a save→reload round trip, and
+// the secret-redaction path preserves them (they are not secrets).
+func TestSaveConfigOpenAIProviderAPIAndOverridesRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "gogen.conf")
+	cfg := Merge(nil, FlagOverrides{})
+	cfg.OpenAIProviders = []config.OpenAIProviderConfig{{
+		Name:    "gateway",
+		BaseURL: "https://gateway.example/v1",
+		APIKey:  "sk-secret",
+		API:     "responses",
+		ModelOverrides: map[string]config.ModelOverride{
+			"claude-sonnet": {API: "messages", BaseURL: "https://api.anthropic.com"},
+		},
+	}}
+	if err := SaveConfig(cfgPath, "", cfg, "", WriteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "sk-secret") {
+		t.Fatalf("api key persisted without IncludeSecrets:\n%s", data)
+	}
+	pf, err := Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := Merge(pf, FlagOverrides{})
+	if len(got.OpenAIProviders) != 1 {
+		t.Fatalf("providers = %+v", got.OpenAIProviders)
+	}
+	p := got.OpenAIProviders[0]
+	if p.API != "responses" {
+		t.Fatalf("api = %q, want responses", p.API)
+	}
+	if ov := p.ModelOverrides["claude-sonnet"]; ov.API != "messages" || ov.BaseURL != "https://api.anthropic.com" {
+		t.Fatalf("override = %+v", ov)
 	}
 }
 

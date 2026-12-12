@@ -176,6 +176,50 @@ type MCPServerConfig struct {
 	ToolTimeoutSecs int `json:"tool_timeout_secs,omitempty" yaml:"tool_timeout_secs,omitempty"`
 }
 
+// Wire API identifiers for one provider profile (the "api" key). Auto keeps
+// the historical behavior: the dialect is detected per model (catalog hint,
+// models.dev registry, host heuristic) and falls back to chat completions.
+const (
+	ProviderAPIAuto            = "auto"
+	ProviderAPIChatCompletions = "chat-completions"
+	ProviderAPIResponses       = "responses"
+	ProviderAPIMessages        = "messages"
+	ProviderAPIGenerateContent = "generate-content"
+)
+
+// NormalizeProviderAPI canonicalizes a provider "api" value: empty and
+// "auto" both mean auto; the canonical names and the aliases users and
+// providers actually write map to their canonical name. ok=false for an
+// unknown value so a typo is rejected at save/load time instead of silently
+// falling back to auto.
+func NormalizeProviderAPI(s string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", ProviderAPIAuto:
+		return ProviderAPIAuto, true
+	case ProviderAPIChatCompletions, "chat", "completions", "chat_completions":
+		return ProviderAPIChatCompletions, true
+	case ProviderAPIResponses, "response", "openai-responses":
+		return ProviderAPIResponses, true
+	case ProviderAPIMessages, "anthropic", "anthropic-messages", "messages-api":
+		return ProviderAPIMessages, true
+	case ProviderAPIGenerateContent, "gemini", "google", "generate_content":
+		return ProviderAPIGenerateContent, true
+	}
+	return "", false
+}
+
+// ModelOverride overrides the wire dialect and/or the endpoint for one model
+// ID on one provider profile. It is the persisted backing for the per-model
+// API switcher in the settings UI: the zero value means "use the profile
+// default / the auto-detected protocol".
+type ModelOverride struct {
+	// API pins this model's wire dialect (empty = auto).
+	API string `json:"api,omitempty" yaml:"api,omitempty"`
+	// BaseURL sends this model's requests to a different endpoint than the
+	// profile's base URL (empty = the profile endpoint).
+	BaseURL string `json:"baseUrl,omitempty" yaml:"base_url,omitempty"`
+}
+
 // OpenAIProviderConfig describes one registered OpenAI-compatible API
 // endpoint: a base URL, an optional API key, and an optional default model.
 // The legacy OpenAIKey/OpenAIModel/OpenAIURL fields form the implicit
@@ -188,13 +232,25 @@ type OpenAIProviderConfig struct {
 	BaseURL string `json:"baseUrl" yaml:"base_url"`
 	APIKey  string `json:"apiKey,omitempty" yaml:"api_key,omitempty"`
 	Model   string `json:"model,omitempty" yaml:"model,omitempty"`
+	// API selects the wire dialect for this profile: auto (default),
+	// chat-completions, responses, messages, or generate-content. Auto is
+	// resolved per model, so one profile can serve several dialects.
+	API string `json:"api,omitempty" yaml:"api,omitempty"`
+	// ModelOverrides pins the dialect (and optionally the endpoint) per model
+	// ID, overriding the auto-detected default for that model. The zero-value
+	// entry is ignored, so the map may be written sparsely.
+	ModelOverrides map[string]ModelOverride `json:"modelOverrides,omitempty" yaml:"model_overrides,omitempty"`
 }
 
 type Config struct {
 	OpenAIKey   string
 	OpenAIModel string
 	OpenAIURL   string
-	WorkingDir  string
+	// OpenAIAPI pins the default profile's wire dialect (empty/auto = detect
+	// per model). The additional registered providers carry their own API
+	// field; this is the legacy single-provider equivalent.
+	OpenAIAPI  string
+	WorkingDir string
 
 	ContextLimit              int
 	CompactThreshold          float64

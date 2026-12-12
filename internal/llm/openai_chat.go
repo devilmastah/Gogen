@@ -57,6 +57,15 @@ func (p *OpenAIProvider) clientForModel(ctx context.Context) *openai.Client {
 		p.modelsMu.RUnlock()
 		return p.fallbackClient()
 	}
+	// A per-model endpoint override (the settings UI's per-model switcher)
+	// routes this model to its own base URL, ahead of every profile-level
+	// routing rule: the user's explicit pin must win.
+	if ov, ok := prof.modelOverrides[ref.ID]; ok {
+		if baseURL := strings.TrimSpace(ov.BaseURL); baseURL != "" {
+			p.modelsMu.RUnlock()
+			return p.overrideClient(prof, baseURL)
+		}
+	}
 	if prof.zenStream == nil || prof.goStream == nil {
 		c := prof.stream
 		p.modelsMu.RUnlock()
@@ -435,6 +444,9 @@ func newChatRequest(body []byte, model string) (openai.ChatCompletionNewParams, 
 }
 
 func (p *OpenAIProvider) GenerateResponse(ctx context.Context, messages []Message, allowedTools map[string]struct{}, tools []Tool) (Response, error) {
+	if p.currentProtocol() == WireResponses {
+		return p.generateResponses(ctx, messages, allowedTools, tools)
+	}
 	req := p.newRoundRequest(ctx, messages, allowedTools, tools)
 	resp, err := p.nonStreamingTurn(ctx, req)
 	if err == nil || !req.extras || !chatTemplateKwargsRejected(err) {
@@ -538,7 +550,7 @@ func (p *OpenAIProvider) generateResponseBody(ctx context.Context, client *opena
 // middlebox idle timeout) plus a short single-line cause. The error can
 // embed the provider's message (SDK error text, via apiErrorSurface) or
 // wrap several lines.
-func streamRetryLabel(stage string, acc *streamAccumulator, err error) string {
+func streamRetryLabel(stage string, rendered renderedState, err error) string {
 	cause := ""
 	if err != nil {
 		cause = err.Error()
@@ -551,7 +563,7 @@ func streamRetryLabel(stage string, acc *streamAccumulator, err error) string {
 		}
 	}
 	label := stage
-	if acc != nil && !acc.renderedOutput() {
+	if !rendered.any() {
 		label += " before any output"
 	}
 	if cause == "" {
@@ -560,40 +572,16 @@ func streamRetryLabel(stage string, acc *streamAccumulator, err error) string {
 	return label + ": " + cause
 }
 
-// GenerateResponseStream streams one chat completion with a two-stage
-// recovery ladder for failed streams: one muted streaming retry first, then
-// the non-streaming fallback (handleStreamFallback). The retry stays on the
-// streaming path, so arriving chunks keep resetting the per-read idle
-// deadline (sse_http.go) — a long regeneration cannot hit the hard read cap
-// the non-streaming path dies on (llama.cpp sends nothing until the whole
-// completion is done). Round-end callbacks (OnStreamEnd /
-// OnRecoverPartialStream) stay owned by the agent loop on every path.
+// GenerateResponseStream streams one model round with the shared two-stage
+// recovery ladder (see recoverStream): one streaming retry first, then the
+// non-streaming fallback. The wire dialect is chosen per model (see
+// protocolFor); each dialect implements streamTurn, so the ladder, stall
+// watchdog, budget stop and error policy are shared.
 func (p *OpenAIProvider) GenerateResponseStream(ctx context.Context, messages []Message, allowedTools map[string]struct{}, tools []Tool, h *StreamHandlers) (*StreamResult, error) {
 	h = ensureStreamCallbacks(h)
 
-	// Convert and serialize the turn ONCE. Every attempt below — the first
-	// stream, the muted retry, and the non-streaming fallback — re-requests
-	// the identical conversation, so re-building it per attempt was pure
-	// duplicated work (see roundRequest).
-	req := p.newRoundRequest(ctx, messages, allowedTools, tools)
-
-	at := p.streamChatAttempt(ctx, req, h)
-	if at.err != nil && req.extras && !at.acc.renderedOutput() && chatTemplateKwargsRejected(at.err) {
-		// The endpoint refuses the optional chat_template_kwargs (a strict
-		// gateway fails the whole request for the unrecognized field). Only
-		// an attempt that rendered NOTHING can be re-issued: a partial
-		// generation must not be restarted into the same bubble. The refusal
-		// is recorded as the endpoint's capability answer, so the rebuilt
-		// round (and every later round, in this session and its siblings)
-		// omits the parameter.
-		debuglog.Write("llm/stream_recovery", "endpoint rejected chat_template_kwargs; retrying without extras", "", map[string]any{
-			"streamError": clipErrForLog(at.err),
-			"variant":     "stream",
-		})
-		p.rejectPreserveReasoning()
-		req = p.newRoundRequest(ctx, messages, allowedTools, tools)
-		at = p.streamChatAttempt(ctx, req, h)
-	}
+	turn := p.newStreamTurn(ctx, messages, allowedTools, tools)
+	at := turn.stream(ctx, h)
 	if at.err == nil {
 		return at.result, nil
 	}
@@ -606,131 +594,63 @@ func (p *OpenAIProvider) GenerateResponseStream(ctx context.Context, messages []
 		// retry existed — re-requesting the turn is what those paths avoid.
 		return at.result, at.err
 	}
-	streamErr := at.err
-	if permanentStreamError(streamErr) {
-		// A refusal on the request's merits (context length, auth, bad
-		// parameter, unknown model): retrying or re-uploading non-streaming
-		// cannot succeed. Return it so the caller runs its own recovery —
-		// forced compaction for an overflow — instead of paying the retry
-		// backoff and a third upload first.
-		debuglog.Write("llm/stream_recovery", "permanent stream refusal; skipping the recovery ladder", "", map[string]any{
-			"streamError": clipErrForLog(streamErr),
-		})
-		return nil, fmt.Errorf("stream error: %w", wrapContextWindowError(surfaceAPIError(streamErr)))
-	}
-	debuglog.Write("llm/stream_recovery", "stream attempt failed; recovery ladder entered", "", map[string]any{
-		"streamError": clipErrForLog(streamErr),
-		"retryable":   retryableStreamError(streamErr),
-		"hadPartial": at.acc.fullContent.Len() > 0 || at.acc.fullReasoning.Len() > 0 ||
-			at.acc.fullRefusal.Len() > 0 || len(at.acc.tcAccums) > 0,
-	})
-	// trimAcc is the rendered text the final recovery must trim against
-	// (see trimRecoveredText): attempt 1's partial output normally, or —
-	// when the retry delivered live — the retry's own partial output.
-	trimAcc := at.acc
-	// rateLimited tracks whether ANY attempt in the ladder hit a provider
-	// rate limit: that changes the recovery policy below (pace to Retry-After,
-	// and do not spend a non-streaming regeneration on a limit).
-	rateLimited := isRateLimited(streamErr)
-	if retryableStreamError(streamErr) {
-		// Hosts must know so the UI can leave the bare-spinner state; the
-		// reason carries how far the attempt got and the underlying cause,
-		// so hosts (and users) can see WHY the stream broke without
-		// enabling the debug log.
-		h.OnStreamRetry(streamRetryLabel("stream interrupted", at.acc, streamErr))
-		// Let a briefly-persistent failure condition (router re-dialing a
-		// dead upstream, a LAN blip) clear before re-requesting: an
-		// immediate retry lands in the same dead window and burns the
-		// ladder's only streaming attempt. A provider that told us how long
-		// to wait (Retry-After) is obeyed instead of guessing.
-		if waitErr := waitStreamBackoff(ctx, recoveryDelay(streamErr, 0)); waitErr != nil {
-			return nil, waitErr
-		}
-		if at.acc.renderedOutput() {
-			// Muted retry: the client has already rendered a prefix of the
-			// dead attempt, so the retry cannot stream live (its tokens would
-			// interleave with text from another generation). Delivery is
-			// buffered and trimmed at the end by trimRecoveredText, which
-			// drops an EXACT prefix only. A divergent re-generation is
-			// therefore delivered in FULL on top of the already-rendered
-			// text: nothing resets the bubble — no host implements
-			// OnRecoverPartialStream (the TUI and the web sink both wire a
-			// no-op), and firing it here would double-deliver the round-end
-			// events the agent loop owns — so the live pane shows
-			// prefix+regeneration while the transcript keeps only the
-			// recovered generation. TestStreamRetryDivergentTextIsEmittedInFull
-			// pins that.
-			if res, retryErr := p.retryStreamChat(ctx, req, h, at.acc); retryErr == nil {
-				debuglog.Write("llm/stream_recovery", "muted streaming retry recovered the round", "", nil)
-				return res, nil
-			} else {
-				rateLimited = rateLimited || isRateLimited(retryErr)
-				debuglog.Write("llm/stream_retry", "streaming retry failed; using non-streaming fallback", "", map[string]any{
-					"streamError": clipErrForLog(streamErr),
-					"retryError":  clipErrForLog(retryErr),
-				})
-				streamErr = fmt.Errorf("%w; streaming retry also failed: %v", streamErr, retryErr)
-			}
-		} else {
-			// Attempt 1 rendered NOTHING (the break hit before any output):
-			// there is no rendered prefix to diverge from, so muting serves
-			// no purpose — the retry delivers live, exactly like a normal
-			// stream, instead of a silent end-of-retry batch.
-			live := p.streamChatAttempt(ctx, req, h)
-			if live.err == nil {
-				if live.result.Model == "" {
-					live.result.Model = at.acc.model
-				}
-				debuglog.Write("llm/stream_recovery", "live streaming retry recovered the round", "", nil)
-				return live.result, nil
-			}
-			rateLimited = rateLimited || isRateLimited(live.err)
-			debuglog.Write("llm/stream_retry", "streaming retry failed; using non-streaming fallback", "", map[string]any{
-				"streamError": clipErrForLog(streamErr),
-				"retryError":  clipErrForLog(live.err),
-			})
-			streamErr = fmt.Errorf("%w; streaming retry also failed: %v", streamErr, live.err)
-			trimAcc = live.acc
-		}
-	}
-	// A rate-limited round must NOT spend a non-streaming regeneration. The
-	// fallback uploads the entire conversation a third time, and a rate limit
-	// is not a transport failure that a re-request can fix — re-requesting
-	// only deepens the queue the request is already waiting on. The provider's
-	// own transport retry (with Retry-After honored) and the streaming retry
-	// above are the recovery budget for this condition.
-	if rateLimited {
-		debuglog.Write("llm/stream_recovery", "rate limited: skipping the non-streaming fallback", "", map[string]any{
-			"streamError": clipErrForLog(streamErr),
-		})
-		return nil, fmt.Errorf("stream error: %w", wrapContextWindowError(surfaceAPIError(streamErr)))
-	}
-	// The fallback re-requests the turn non-streaming (llama.cpp delivers
-	// nothing until the whole completion is done); hosts must know the
-	// spinner now covers a full silent regeneration.
-	h.OnStreamRetry(streamRetryLabel("non-streaming recovery", trimAcc, streamErr))
-	// Longer wait than the streaming retry: the fallback re-requests the
-	// whole turn, so it is worth giving the upstream a bigger window to
-	// recover before spending a full silent regeneration on it.
-	if waitErr := waitStreamBackoff(ctx, recoveryDelay(streamErr, 1)); waitErr != nil {
-		return nil, waitErr
-	}
-	return p.handleStreamFallback(ctx, req, h, streamErr, trimAcc)
+	return p.recoverStream(ctx, h, turn, at)
 }
 
-// streamAttempt is the outcome of one streaming request. acc is always
-// non-nil; result is non-nil only when err is nil.
-type streamAttempt struct {
-	result *StreamResult
-	acc    *streamAccumulator
-	err    error
-	// fallbackEligible marks recoverable stream failures — everything that
-	// surfaces as stream.Err() on a non-grace close: transport drops and
-	// read timeouts, malformed SSE payloads, mid-stream SSE error frames,
-	// and HTTP statuses on the streaming POST (which arrive only after the
-	// SDK's own transport-level retries are exhausted). Clean closes that
-	// built no result and grace expirations are terminal.
-	fallbackEligible bool
+// newStreamTurn builds the wire adapter for one round's dialect.
+func (p *OpenAIProvider) newStreamTurn(ctx context.Context, messages []Message, allowedTools map[string]struct{}, tools []Tool) streamTurn {
+	switch p.currentProtocol() {
+	case WireResponses:
+		return p.newResponsesTurn(ctx, messages, allowedTools, tools)
+	default:
+		return p.newChatTurn(ctx, messages, allowedTools, tools)
+	}
+}
+
+// chatTurn is the chat-completions implementation of streamTurn. It owns the
+// round's memoized request bodies and re-issues the turn without the optional
+// llama.cpp kwargs when the endpoint rejects them.
+type chatTurn struct {
+	p        *OpenAIProvider
+	messages []Message
+	allowed  map[string]struct{}
+	tools    []Tool
+	req      *roundRequest
+}
+
+func (p *OpenAIProvider) newChatTurn(ctx context.Context, messages []Message, allowed map[string]struct{}, tools []Tool) *chatTurn {
+	return &chatTurn{
+		p:        p,
+		messages: messages,
+		allowed:  allowed,
+		tools:    tools,
+		req:      p.newRoundRequest(ctx, messages, allowed, tools),
+	}
+}
+
+func (t *chatTurn) stream(ctx context.Context, h *StreamHandlers) streamAttempt {
+	at := t.p.streamChatAttempt(ctx, t.req, h)
+	if at.err != nil && t.req.extras && !at.rendered.any() && chatTemplateKwargsRejected(at.err) {
+		// The endpoint refuses the optional chat_template_kwargs (a strict
+		// gateway fails the whole request for the unrecognized field). Only
+		// an attempt that rendered NOTHING can be re-issued: a partial
+		// generation must not be restarted into the same bubble. The refusal
+		// is recorded as the endpoint's capability answer, so the rebuilt
+		// round (and every later round, in this session and its siblings)
+		// omits the parameter.
+		debuglog.Write("llm/stream_recovery", "endpoint rejected chat_template_kwargs; retrying without extras", "", map[string]any{
+			"streamError": clipErrForLog(at.err),
+			"variant":     "stream",
+		})
+		t.p.rejectPreserveReasoning()
+		t.req = t.p.newRoundRequest(ctx, t.messages, t.allowed, t.tools)
+		at = t.p.streamChatAttempt(ctx, t.req, h)
+	}
+	return at
+}
+
+func (t *chatTurn) nonStream(ctx context.Context) (Response, error) {
+	return t.p.nonStreamingTurn(ctx, t.req)
 }
 
 // retryableStreamError reports whether a failed streaming attempt is worth
@@ -847,55 +767,21 @@ func retryableHTTPStatus(code int) bool {
 	return code >= 500
 }
 
-// retryStreamChat runs ONE additional streaming attempt with live-delivery
-// callbacks muted, and on success delivers only the text the client has not
-// already rendered: the suffix beyond the first attempt's partial output,
-// via trimRecoveredText — the same contract as the non-streaming fallback.
-// Tokens cannot be delivered live during the retry: a fresh generation
-// matches the already-rendered prefix only until it diverges, and the trim
-// contract forbids splicing two divergent generations into one bubble.
-// Tool-call UI callbacks stay muted too: partial chips from the dead attempt
-// are left as rendered, like the non-streaming fallback, and the round-end
-// callbacks remain with the agent loop.
-func (p *OpenAIProvider) retryStreamChat(ctx context.Context, req *roundRequest, h *StreamHandlers, first *streamAccumulator) (*StreamResult, error) {
-	quiet := ensureStreamCallbacks(&StreamHandlers{})
-	at := p.streamChatAttempt(ctx, req, quiet)
-	if at.err != nil {
-		return nil, at.err
-	}
-	result := at.result
-	reasoning := trimRecoveredText(first.fullReasoning.String(), result.Reasoning)
-	content := trimRecoveredText(first.fullContent.String(), result.Content)
-	refusal := trimRecoveredText(first.fullRefusal.String(), result.Refusal)
-	if reasoning != "" {
-		h.OnThinkingToken(reasoning)
-	}
-	if content != "" {
-		h.OnToken(content)
-	} else if refusal != "" {
-		h.OnToken(refusal)
-	}
-	if result.Model == "" {
-		result.Model = first.model
-	}
-	result.PartialStream = len(first.tcAccums) > 0 || first.fullContent.Len() > 0 || first.fullRefusal.Len() > 0 || first.extras.textLen() > 0
-	return result, nil
-}
-
 // budgetStopAttempt returns the text accumulated so far as a successful
 // partial round. A nil or empty build (the stream stopped before any
 // finish reason) is still a budget stop, not an error the retry ladder
 // should regenerate.
 func budgetStopAttempt(acc *streamAccumulator) streamAttempt {
+	rendered := acc.renderedState()
 	res, err := acc.buildResult()
 	if err != nil || res == nil {
-		return streamAttempt{result: &StreamResult{FinishReason: "budget", BudgetStop: true}, acc: acc}
+		return streamAttempt{result: &StreamResult{FinishReason: "budget", BudgetStop: true}, rendered: rendered}
 	}
 	res.BudgetStop = true
 	if res.FinishReason == "" {
 		res.FinishReason = "budget"
 	}
-	return streamAttempt{result: res, acc: acc}
+	return streamAttempt{result: res, rendered: rendered}
 }
 
 // streamChatAttempt performs ONE streaming chat-completion request,
@@ -909,7 +795,7 @@ func (p *OpenAIProvider) streamChatAttempt(ctx context.Context, req *roundReques
 
 	body, err := req.streaming()
 	if err != nil {
-		return streamAttempt{acc: newStreamAccumulator(), err: fmt.Errorf("serialize chat request: %w", err)}
+		return streamAttempt{err: fmt.Errorf("serialize chat request: %w", err)}
 	}
 	params, opts := newChatRequest(body, req.base.Model)
 	stream := req.client.Chat.Completions.NewStreaming(ctx, params, opts...)
@@ -999,13 +885,13 @@ func (p *OpenAIProvider) streamChatAttempt(ctx context.Context, req *roundReques
 		// moving: reset the stall clock.
 		lastChunk.Store(time.Now().UnixNano())
 		if ctx.Err() != nil {
-			return streamAttempt{acc: acc, err: ctx.Err()}
+			return streamAttempt{rendered: acc.renderedState(), err: ctx.Err()}
 		}
 		if stop := acc.processChunk(stream.Current(), onToken, onThinking, h); stop {
 			break
 		}
 		if ctx.Err() != nil {
-			return streamAttempt{acc: acc, err: ctx.Err()}
+			return streamAttempt{rendered: acc.renderedState(), err: ctx.Err()}
 		}
 		// A budget stop is a finished partial round, not a transport
 		// failure: return what was generated and do not enter the retry
@@ -1039,7 +925,7 @@ func (p *OpenAIProvider) streamChatAttempt(ctx context.Context, req *roundReques
 	}
 
 	if err := ctx.Err(); err != nil {
-		return streamAttempt{acc: acc, err: err}
+		return streamAttempt{rendered: acc.renderedState(), err: err}
 	}
 
 	if err := stream.Err(); err != nil {
@@ -1050,7 +936,7 @@ func (p *OpenAIProvider) streamChatAttempt(ctx context.Context, req *roundReques
 			// instead of sending [DONE]) rather than triggering the
 			// non-streaming fallback, which would re-request the turn.
 			res, berr := acc.buildResult()
-			return streamAttempt{result: res, acc: acc, err: berr}
+			return streamAttempt{result: res, rendered: acc.renderedState(), err: berr}
 		}
 		if acc.drainExpired.Load() {
 			// The stream was closed by the usage-drain grace timer (see
@@ -1060,80 +946,13 @@ func (p *OpenAIProvider) streamChatAttempt(ctx context.Context, req *roundReques
 			// transport failure: no retry, no non-streaming fallback (both
 			// would re-request a turn whose answer is already complete).
 			res, berr := acc.buildResult()
-			return streamAttempt{result: res, acc: acc, err: berr}
+			return streamAttempt{result: res, rendered: acc.renderedState(), err: berr}
 		}
-		return streamAttempt{acc: acc, err: err, fallbackEligible: true}
+		return streamAttempt{rendered: acc.renderedState(), err: err, fallbackEligible: true}
 	}
 
 	res, berr := acc.buildResult()
-	return streamAttempt{result: res, acc: acc, err: berr}
-}
-
-// handleStreamFallback is the last stage of the stream recovery ladder: the
-// streaming attempt AND the muted streaming retry both failed, so it attempts
-// a non-streaming request to recover partial results.
-func (p *OpenAIProvider) handleStreamFallback(ctx context.Context, req *roundRequest, h *StreamHandlers, streamErr error, acc *streamAccumulator) (*StreamResult, error) {
-	// Deliberately NOT firing OnStreamEnd / OnRecoverPartialStream here: the
-	// agent loop owns those and fires them exactly once when it finalizes the
-	// round (finishStreamUI on the content path, the tool-call branch + the
-	// PartialStream check on the tool path). Firing them here too would
-	// double-deliver stream_end frames / streamRoundEndMsg on every stream
-	// failure; the error path that runs when the fallback also fails already
-	// finalizes the round itself. h came from GenerateResponseStream, which
-	// ran ensureStreamCallbacks, so the callbacks used below are non-nil.
-	//
-	// The body is the round's own non-streaming variant: the conversation was
-	// converted once by GenerateResponseStream, so the ladder's third attempt
-	// (after the first stream and the muted retry) does not re-encode it.
-	resp, fbErr := p.nonStreamingTurn(ctx, req)
-	if fbErr != nil {
-		debuglog.Write("llm/stream_recovery", "non-streaming fallback failed", "", map[string]any{
-			"streamError":   clipErrForLog(streamErr),
-			"fallbackError": clipErrForLog(fbErr),
-		})
-		// Classify the STREAM error (the primary cause): a context-window
-		// refusal that also fails the fallback must reach the agent run
-		// loop still classified, so it recovers in-loop instead of
-		// aborting the turn.
-		return nil, fmt.Errorf("stream error: %w (non-streaming fallback also failed: %v)", wrapContextWindowError(surfaceAPIError(streamErr)), surfaceAPIError(fbErr))
-	}
-	// Re-render only the suffix beyond what the failed stream already
-	// emitted, so the live bubble does not show the recovered text twice (a
-	// retry of the same request typically re-generates the same opening, and
-	// the client already rendered the partial stream). The StreamResult below
-	// still carries the complete recovery for persistence — only the live
-	// re-render is trimmed.
-	reasoning := trimRecoveredText(acc.fullReasoning.String(), resp.Reasoning)
-	content := trimRecoveredText(acc.fullContent.String(), resp.Content)
-	refusal := trimRecoveredText(acc.fullRefusal.String(), resp.Refusal)
-	if reasoning != "" {
-		h.OnThinkingToken(reasoning)
-	}
-	if content != "" {
-		h.OnToken(content)
-	} else if refusal != "" {
-		h.OnToken(refusal)
-	}
-	// The non-streaming fallback may omit the model field; the failed stream
-	// already reported one (router endpoints resolve aliases server-side).
-	model := resp.Model
-	if model == "" {
-		model = acc.model
-	}
-	logFallbackResponse(model, streamErr, resp)
-	debuglog.Write("llm/stream_recovery", "non-streaming fallback recovered the round", "", map[string]any{
-		"streamError": clipErrForLog(streamErr),
-		"model":       model,
-	})
-	return &StreamResult{
-		Content:       resp.Content,
-		Reasoning:     resp.Reasoning,
-		Refusal:       resp.Refusal,
-		ToolCalls:     resp.ToolCalls,
-		Usage:         resp.Usage,
-		PartialStream: len(acc.tcAccums) > 0 || acc.fullContent.Len() > 0 || acc.fullRefusal.Len() > 0 || acc.extras.textLen() > 0,
-		Model:         model,
-	}, nil
+	return streamAttempt{result: res, rendered: acc.renderedState(), err: berr}
 }
 
 // trimRecoveredText drops the portion of a recovered response the client

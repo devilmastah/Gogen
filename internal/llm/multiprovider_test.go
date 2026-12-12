@@ -380,7 +380,7 @@ func TestModelsDevURLsForOwningProfile(t *testing.T) {
 // duplicate-model precedence), followed by the additional providers in
 // order, and empty names normalize to "default".
 func TestProviderProfilesBuilder(t *testing.T) {
-	profiles := ProviderProfiles("legacy-key", "gpt-4o", "https://legacy.example/v1", []config.OpenAIProviderConfig{
+	profiles := ProviderProfiles("legacy-key", "gpt-4o", "https://legacy.example/v1", "", []config.OpenAIProviderConfig{
 		{Name: "local", BaseURL: "http://127.0.0.1:8080/v1", Model: "llama3.1"},
 		{Name: "other", BaseURL: "https://other.example/v1", APIKey: "other-key"},
 	})
@@ -396,7 +396,7 @@ func TestProviderProfilesBuilder(t *testing.T) {
 	if profiles[2].Name != "other" || profiles[2].APIKey != "other-key" {
 		t.Fatalf("additional profile 2 = %+v", profiles[2])
 	}
-	empty := ProviderProfiles("", "", "", nil)
+	empty := ProviderProfiles("", "", "", "", nil)
 	if len(empty) != 1 || empty[0].Name != "default" {
 		t.Fatalf("empty input should yield just the default profile, got %+v", empty)
 	}

@@ -103,15 +103,30 @@ func mergeOpenAIProviders(file FileConfig) []config.OpenAIProviderConfig {
 		out := make([]config.OpenAIProviderConfig, len(file.OpenAIProviders))
 		for i, p := range file.OpenAIProviders {
 			out[i] = config.OpenAIProviderConfig{
-				Name:    p.Name,
-				BaseURL: p.BaseURL,
-				APIKey:  p.APIKey,
-				Model:   p.Model,
+				Name:           p.Name,
+				BaseURL:        p.BaseURL,
+				APIKey:         p.APIKey,
+				Model:          p.Model,
+				API:            p.API,
+				ModelOverrides: modelOverridesToConfig(p.ModelOverrides),
 			}
 		}
 		return out
 	}
 	return nil
+}
+
+// modelOverridesToConfig converts the file form of per-model overrides to
+// the runtime form, preserving nil (no overrides written).
+func modelOverridesToConfig(in map[string]ModelOverrideEntry) map[string]config.ModelOverride {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]config.ModelOverride, len(in))
+	for id, ov := range in {
+		out[id] = config.ModelOverride{API: ov.API, BaseURL: ov.BaseURL}
+	}
+	return out
 }
 
 // mergeCompactKeepRecentMessages merges the compact_keep_recent_messages

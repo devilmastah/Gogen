@@ -4,8 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"strings"
+
+	"gogen/internal/config"
 
 	"gopkg.in/yaml.v3"
 )
@@ -181,6 +184,9 @@ func parseYAMLFrontMatter(yamlText string) (FileConfig, error) {
 	if err := validateMCPServers(cfg.MCPServers); err != nil {
 		return FileConfig{}, err
 	}
+	if _, ok := config.NormalizeProviderAPI(cfg.OpenAIAPI); !ok {
+		return FileConfig{}, fmt.Errorf("openai_api: unknown api %q (want auto, chat-completions, responses, messages, or generate-content)", cfg.OpenAIAPI)
+	}
 	if err := validateOpenAIProviders(cfg.OpenAIProviders); err != nil {
 		return FileConfig{}, err
 	}
@@ -235,6 +241,23 @@ func validateOpenAIProviders(providers []OpenAIProviderEntry) error {
 	for i, p := range providers {
 		if p.Name == "" {
 			return fmt.Errorf("openai_providers[%d] requires name", i)
+		}
+		if _, ok := config.NormalizeProviderAPI(p.API); !ok {
+			return fmt.Errorf("openai_providers[%d]: unknown api %q (want auto, chat-completions, responses, messages, or generate-content)", i, p.API)
+		}
+		for modelID, ov := range p.ModelOverrides {
+			if strings.TrimSpace(modelID) == "" {
+				return fmt.Errorf("openai_providers[%d]: model_overrides key must be a model ID", i)
+			}
+			if _, ok := config.NormalizeProviderAPI(ov.API); !ok {
+				return fmt.Errorf("openai_providers[%d].model_overrides[%q]: unknown api %q", i, modelID, ov.API)
+			}
+			if ov.BaseURL != "" {
+				u, err := url.Parse(strings.TrimSpace(ov.BaseURL))
+				if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+					return fmt.Errorf("openai_providers[%d].model_overrides[%q]: invalid base_url %q (want http(s))", i, modelID, ov.BaseURL)
+				}
+			}
 		}
 	}
 	return nil

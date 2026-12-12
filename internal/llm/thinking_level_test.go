@@ -3,7 +3,6 @@ package llm
 import (
 	"context"
 	"encoding/json"
-	"os"
 	"path/filepath"
 	"testing"
 
@@ -44,15 +43,8 @@ func effortRegistry(t *testing.T, models map[string][]string) *modelinfo.Resolve
 		}
 		modelsMap[id] = entry
 	}
-	dir := t.TempDir()
-	cache := filepath.Join(dir, "models.json")
-	b, err := json.Marshal(reg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(cache, b, 0o644); err != nil {
-		t.Fatal(err)
-	}
+	cache := filepath.Join(t.TempDir(), "models.json")
+	writeModelsDevRegistry(t, cache, reg)
 	return modelinfo.NewResolver(cache)
 }
 

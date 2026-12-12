@@ -140,14 +140,16 @@ func newStreamAccumulator() *streamAccumulator {
 	}
 }
 
-// renderedOutput reports whether the attempt already surfaced any content,
-// reasoning, refusal, or tool-call fragments. An interrupted attempt with
-// no rendered output died during the silent pre-first-token wait (long
-// prompt processing, backend queueing, or a middlebox idle timeout);
-// rendered output means the break hit mid-generation.
-func (a *streamAccumulator) renderedOutput() bool {
-	return a.fullContent.Len() > 0 || a.fullReasoning.Len() > 0 ||
-		a.fullRefusal.Len() > 0 || len(a.tcAccums) > 0
+// renderedState reduces the accumulator to the protocol-neutral rendered
+// state the shared recovery ladder consumes.
+func (a *streamAccumulator) renderedState() renderedState {
+	return renderedState{
+		content:   a.fullContent.String(),
+		reasoning: a.fullReasoning.String(),
+		refusal:   a.fullRefusal.String(),
+		toolCalls: len(a.tcAccums),
+		model:     a.model,
+	}
 }
 
 func (a *streamAccumulator) processChunk(chunk openai.ChatCompletionChunk, onToken, onThinking func(string), h *StreamHandlers) bool {

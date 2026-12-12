@@ -21,6 +21,18 @@ type OpenAIProviderEntry struct {
 	BaseURL string `yaml:"base_url"`
 	APIKey  string `yaml:"api_key"`
 	Model   string `yaml:"model"`
+	// API pins the wire dialect for the profile (auto/chat-completions/
+	// responses/messages/generate-content). Empty means auto.
+	API string `yaml:"api"`
+	// ModelOverrides pins the dialect and/or endpoint per model ID.
+	ModelOverrides map[string]ModelOverrideEntry `yaml:"model_overrides"`
+}
+
+// ModelOverrideEntry is the file form of one per-model override (the
+// settings UI's per-model API switcher).
+type ModelOverrideEntry struct {
+	API     string `yaml:"api"`
+	BaseURL string `yaml:"base_url"`
 }
 
 // FileConfig holds parsed YAML front matter keys.
@@ -34,6 +46,7 @@ type FileConfig struct {
 	OpenAIAPIKey              string                `yaml:"openai_api_key"`
 	OpenAIModel               string                `yaml:"openai_model"`
 	OpenAIBaseURL             string                `yaml:"openai_base_url"`
+	OpenAIAPI                 string                `yaml:"openai_api"`
 	WorkingDir                string                `yaml:"working_dir"`
 	ContextLimit              int                   `yaml:"context_limit"`
 	CompactThreshold          *float64              `yaml:"compact_threshold"`            // 0 = auto-compaction disabled

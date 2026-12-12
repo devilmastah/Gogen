@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -172,7 +173,10 @@ func waitModelsFetch(ctx context.Context, f *modelsFetch) ([]catalogModel, error
 type profileFetchResult struct {
 	name    string
 	routing map[string]*openai.Client
-	err     error
+	// wire carries the catalog-declared wire dialect per model ID (see
+	// catalogWireHint); nil when the endpoint declares none.
+	wire map[string]WireProtocol
+	err  error
 }
 
 // fetchModelsWithProfiles loads the merged catalog from every registered
@@ -192,6 +196,7 @@ func (p *OpenAIProvider) fetchModelsWithProfiles(ctx context.Context, armBackoff
 	type result struct {
 		models  []openai.Model
 		routing map[string]*openai.Client
+		wire    map[string]WireProtocol
 		err     error
 	}
 	// query lists one endpoint. The download itself is shared process-wide
@@ -219,7 +224,13 @@ func (p *OpenAIProvider) fetchModelsWithProfiles(ctx context.Context, armBackoff
 				routing[models[i].ID] = stream
 			}
 		}
-		return result{models: models, routing: routing, err: err}
+		wire := make(map[string]WireProtocol, len(models))
+		for i := range models {
+			if hint := catalogWireHint(models[i].RawJSON()); hint != "" {
+				wire[models[i].ID] = hint
+			}
+		}
+		return result{models: models, routing: routing, wire: wire, err: err}
 	}
 
 	// queryProfile fetches one profile's endpoint set. An OpenCode profile
@@ -271,6 +282,18 @@ func (p *OpenAIProvider) fetchModelsWithProfiles(ctx context.Context, armBackoff
 			}
 			routing[id] = c
 		}
+		// Wire-dialect hints merge with the same precedence as routing: a
+		// model listed by both twins takes the Go entry's declaration.
+		wire := make(map[string]WireProtocol, len(goRes.wire)+len(zenRes.wire))
+		for id, p := range goRes.wire {
+			wire[id] = p
+		}
+		for id, p := range zenRes.wire {
+			if _, goWins := wire[id]; goWins {
+				continue
+			}
+			wire[id] = p
+		}
 		var errs []error
 		if zenRes.err != nil {
 			errs = append(errs, zenRes.err)
@@ -281,7 +304,7 @@ func (p *OpenAIProvider) fetchModelsWithProfiles(ctx context.Context, armBackoff
 		if len(models) == 0 && len(errs) > 0 {
 			return result{err: errors.Join(errs...)}
 		}
-		return result{models: models, routing: routing}
+		return result{models: models, routing: routing, wire: wire}
 	}
 
 	profiles := p.resolvedProfiles()
@@ -321,7 +344,7 @@ func (p *OpenAIProvider) fetchModelsWithProfiles(ctx context.Context, armBackoff
 	perProfile := make([]profileFetchResult, 0, len(profiles))
 	for i, prof := range profiles {
 		res := results[i]
-		perProfile = append(perProfile, profileFetchResult{name: prof.name, routing: res.routing, err: res.err})
+		perProfile = append(perProfile, profileFetchResult{name: prof.name, routing: res.routing, wire: res.wire, err: res.err})
 		if res.err != nil {
 			errs = append(errs, res.err)
 			continue
@@ -360,17 +383,23 @@ func (p *OpenAIProvider) fetchModelsWithProfiles(ctx context.Context, armBackoff
 // registry lock — see OwnerRegistry's lock-ordering note).
 func (p *OpenAIProvider) applyRouting(perProfile []profileFetchResult) {
 	p.modelClient = make(map[ModelRef]*openai.Client)
+	p.modelWire = make(map[ModelRef]WireProtocol)
 	byName := make(map[string]*profileFetchResult, len(perProfile))
 	for i := range perProfile {
 		byName[perProfile[i].name] = &perProfile[i]
 	}
 	for _, prof := range p.profiles {
-		if prof.zenStream == nil || prof.goStream == nil {
-			continue // not an OpenCode profile: clientForModel routes directly
-		}
 		r := byName[prof.name]
 		if r == nil || r.err != nil {
 			continue // the profile's catalog is down this round
+		}
+		// Wire-dialect hints apply to EVERY profile (not just the OpenCode
+		// twins): any endpoint's catalog may declare per-model protocols.
+		for id, proto := range r.wire {
+			p.modelWire[ModelRef{Profile: prof.name, ID: id}] = proto
+		}
+		if prof.zenStream == nil || prof.goStream == nil {
+			continue // not an OpenCode profile: clientForModel routes directly
 		}
 		for id, c := range r.routing {
 			p.modelClient[ModelRef{Profile: prof.name, ID: id}] = c
@@ -531,6 +560,14 @@ func (p *OpenAIProvider) modelsDevURLsFor(ref ModelRef) []string {
 // then fall back to defaultBaseURL. Caller must hold modelsMu for reading.
 func (p *OpenAIProvider) ownedBaseURLLocked(ref ModelRef) string {
 	normalized := ref.Normalized()
+	// A per-model endpoint override is authoritative: the models.dev lookup
+	// and the /props probe must describe the endpoint the model is actually
+	// sent to, not the profile's default one.
+	if prof := p.profileByNameLocked(normalized.ProfileName()); prof != nil {
+		if b := strings.TrimSpace(prof.modelOverrides[normalized.ID].BaseURL); b != "" {
+			return b
+		}
+	}
 	info := p.modelProfile[normalized]
 	if info.baseURL == "" && ref.Profile == "" {
 		// Bare ID: find the cached catalog entry that owns it.

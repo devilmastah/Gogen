@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"context"
 	"encoding/binary"
 	"encoding/hex"
 	"hash/fnv"
@@ -143,22 +144,34 @@ type ProviderProfile struct {
 	BaseURL string
 	APIKey  string
 	Model   string
+	// API pins the wire dialect for this profile (config.ProviderAPIAuto or
+	// empty = resolve per model). See protocolFor.
+	API string
+	// ModelOverrides pins the dialect and/or endpoint per model ID, the
+	// persisted backing of the per-model API switcher (see
+	// config.ModelOverride).
+	ModelOverrides map[string]config.ModelOverride
 }
 
 // providerProfile is the internal endpoint set: the openai clients for one
 // registered provider. An OpenCode profile additionally carries its zen/go
 // twin clients; non-OpenCode profiles carry a single stream + catalog pair.
 type providerProfile struct {
-	name       string
-	baseURL    string
-	apiKey     string
-	model      string
-	stream     *openai.Client
-	catalog    *openai.Client
-	zenStream  *openai.Client
-	zenCatalog *openai.Client
-	goStream   *openai.Client
-	goCatalog  *openai.Client
+	name    string
+	baseURL string
+	apiKey  string
+	model   string
+	// api is the profile's pinned wire dialect ("" = auto). modelOverrides
+	// pins dialect/endpoint per model ID. Both are immutable for the life of
+	// the profile (SetProfiles rebuilds profiles).
+	api            WireProtocol
+	modelOverrides map[string]config.ModelOverride
+	stream         *openai.Client
+	catalog        *openai.Client
+	zenStream      *openai.Client
+	zenCatalog     *openai.Client
+	goStream       *openai.Client
+	goCatalog      *openai.Client
 }
 
 // modelProfileInfo records which registered provider profile serves a model:
@@ -190,6 +203,14 @@ type OpenAIProvider struct {
 	// Non-OpenCode profiles need no entry: clientForModel uses their stream
 	// client directly. Guarded by modelsMu.
 	modelClient map[ModelRef]*openai.Client
+	// modelWire records the catalog-declared wire dialect per model (the
+	// per-model hint from /models, e.g. OpenCode's api field). Rebuilt with
+	// the catalog like modelClient; guarded by modelsMu.
+	modelWire map[ModelRef]WireProtocol
+	// overrideClients caches the streaming client for a model whose
+	// per-model override points at a different base URL than its profile.
+	// Keyed by base URL; guarded by modelsMu.
+	overrideClients map[string]*openai.Client
 	// profilesGen is bumped by SetProfiles. A catalog fetch started before
 	// the swap records the generation it began with; if the generation
 	// changed when it completes, its results came from the OLD endpoint set
@@ -283,15 +304,19 @@ type OpenAIProvider struct {
 // wins on collisions). Shared by setup.go, the TUI subagent spawner, and
 // the web workspace provider factory so every path aggregates the same
 // endpoint set from the same source values.
-func ProviderProfiles(openAIKey, openAIModel, openAIURL string, providers []config.OpenAIProviderConfig) []ProviderProfile {
+func ProviderProfiles(openAIKey, openAIModel, openAIURL, openAIAPI string, providers []config.OpenAIProviderConfig) []ProviderProfile {
 	profiles := []ProviderProfile{{
 		Name:    "default",
 		BaseURL: openAIURL,
 		APIKey:  openAIKey,
 		Model:   openAIModel,
+		API:     openAIAPI,
 	}}
 	for _, p := range providers {
-		profiles = append(profiles, ProviderProfile{Name: p.Name, BaseURL: p.BaseURL, APIKey: p.APIKey, Model: p.Model})
+		profiles = append(profiles, ProviderProfile{
+			Name: p.Name, BaseURL: p.BaseURL, APIKey: p.APIKey, Model: p.Model,
+			API: p.API, ModelOverrides: p.ModelOverrides,
+		})
 	}
 	return profiles
 }
@@ -404,6 +429,36 @@ func newClientPair(baseURL, apiKey string, st *sessionHeaderState) (stream, cata
 // client stays nil. OpenCode clients are tagged with the per-session
 // X-Opencode-Session header (st); third-party endpoints never see it. A nil
 // st (direct-constructed providers) leaves every client untagged.
+// overrideClient returns the streaming client for a model whose per-model
+// override points at baseURL: the profile's API key and session header are
+// reused, and the client is cached per base URL for the profile's lifetime
+// (SetProfiles resets the cache). Never called with modelsMu held.
+func (p *OpenAIProvider) overrideClient(prof *providerProfile, baseURL string) *openai.Client {
+	p.modelsMu.Lock()
+	if c, ok := p.overrideClients[baseURL]; ok && c != nil {
+		p.modelsMu.Unlock()
+		return c
+	}
+	p.modelsMu.Unlock()
+
+	// Build outside the lock: newClientPair assembles a transport and must
+	// not block other readers. A concurrent build for the same URL is
+	// harmless — one client wins and both are equivalent.
+	stream, _ := newClientPair(baseURL, prof.apiKey, p.sessionHdr)
+
+	p.modelsMu.Lock()
+	if p.overrideClients == nil {
+		p.overrideClients = make(map[string]*openai.Client)
+	}
+	if c, ok := p.overrideClients[baseURL]; ok && c != nil {
+		p.modelsMu.Unlock()
+		return c
+	}
+	p.overrideClients[baseURL] = stream
+	p.modelsMu.Unlock()
+	return stream
+}
+
 func buildProfileClients(prof providerProfile, st *sessionHeaderState) *providerProfile {
 	if isOpencodeURL(prof.baseURL) {
 		prof.stream, prof.catalog = newClientPair(prof.baseURL, prof.apiKey, st)
@@ -423,12 +478,14 @@ func buildProfileClients(prof providerProfile, st *sessionHeaderState) *provider
 // nil for direct-constructed providers).
 func newOpenAIProvider(profiles []*providerProfile, model string, resolver *modelinfo.Resolver, st *sessionHeaderState) *OpenAIProvider {
 	p := &OpenAIProvider{
-		model:          model,
-		modelClient:    make(map[ModelRef]*openai.Client),
-		modelInfo:      resolver,
-		profiles:       profiles,
-		effortsDerived: make(map[ModelRef]derivedEfforts),
-		sessionHdr:     st,
+		model:           model,
+		modelClient:     make(map[ModelRef]*openai.Client),
+		modelWire:       make(map[ModelRef]WireProtocol),
+		overrideClients: make(map[string]*openai.Client),
+		modelInfo:       resolver,
+		profiles:        profiles,
+		effortsDerived:  make(map[ModelRef]derivedEfforts),
+		sessionHdr:      st,
 	}
 	p.modelInfo.Warm() // non-blocking; populate cache before first limit lookup
 	return p
@@ -572,6 +629,119 @@ func (p *OpenAIProvider) CurrentModelRef() ModelRef {
 	return ModelRef{Profile: p.currentModelProfile, ID: p.model}
 }
 
+// profileByNameLocked returns the registered profile named name
+// (DefaultProfileName for ""), or nil when no such profile exists. Caller
+// must hold modelsMu for reading.
+func (p *OpenAIProvider) profileByNameLocked(name string) *providerProfile {
+	profile := ModelRef{Profile: name}.ProfileName()
+	for _, prof := range p.profiles {
+		if prof.name == profile {
+			return prof
+		}
+	}
+	return nil
+}
+
+// wireBaseURL resolves the endpoint that serves the given protocol for the
+// CURRENT model: a per-model endpoint override wins, then the OpenCode
+// protocol family base for the twin that serves the model, then the profile
+// base URL (tests/direct-constructed providers use their stream client).
+func (p *OpenAIProvider) wireBaseURL(protocol WireProtocol) string {
+	ref := p.CurrentModelRef().Normalized()
+	p.modelsMu.RLock()
+	prof := p.profileByNameLocked(ref.ProfileName())
+	var out string
+	if prof != nil {
+		if ov := strings.TrimSpace(prof.modelOverrides[ref.ID].BaseURL); ov != "" {
+			out = ov
+		}
+		if out == "" && prof.zenStream != nil && prof.goStream != nil {
+			// Pick the twin the model is routed to (Go wins on overlap).
+			switch c := p.modelClient[ref]; {
+			case c == prof.goStream:
+				out = openCodeGoBaseURL
+			case c == prof.zenStream:
+				out = openCodeZenBaseURL
+			default:
+				out = prof.baseURL
+			}
+		}
+		if out == "" {
+			out = prof.baseURL
+		}
+	}
+	p.modelsMu.RUnlock()
+	if out == "" {
+		return ""
+	}
+	if mapped, ok := openCodeProtocolBase(out, protocol); ok {
+		return mapped
+	}
+	return out
+}
+
+// protocolClient returns the streaming client for the CURRENT model's
+// protocol endpoint. Empty base (direct-constructed test providers) keeps the
+// regular clientForModel resolution.
+func (p *OpenAIProvider) protocolClient(ctx context.Context, protocol WireProtocol) *openai.Client {
+	base := p.wireBaseURL(protocol)
+	if base == "" {
+		return p.clientForModel(ctx)
+	}
+	p.modelsMu.RLock()
+	prof := p.profileByNameLocked(p.CurrentModelRef().Normalized().ProfileName())
+	p.modelsMu.RUnlock()
+	if prof == nil {
+		return p.clientForModel(ctx)
+	}
+	return p.overrideClient(prof, base)
+}
+
+// protocolFor resolves the wire dialect for ref (see resolveProtocol for the
+// precedence). It never blocks: the models.dev hint is an in-memory/disk
+// lookup, and a cold registry returns "" rather than waiting on the network.
+func (p *OpenAIProvider) protocolFor(ref ModelRef) WireProtocol {
+	ref = ref.Normalized()
+	p.modelsMu.RLock()
+	prof := p.profileByNameLocked(ref.ProfileName())
+	baseURL, api, override := "", "", ""
+	if prof != nil {
+		baseURL, api = prof.baseURL, string(prof.api)
+		if ov, ok := prof.modelOverrides[ref.ID]; ok {
+			override = ov.API
+			if trimmed := strings.TrimSpace(ov.BaseURL); trimmed != "" {
+				baseURL = trimmed
+			}
+		}
+	}
+	catalogHint := string(p.modelWire[ref])
+	p.modelsMu.RUnlock()
+	if baseURL == "" {
+		baseURL = p.defaultBaseURL()
+	}
+	// The registry's model entries carry their own endpoint spelling, which
+	// can differ from the wire base URL (OpenCode: /inference/openai/v1 in the
+	// registry vs /inference/v1 on the wire). Try every spelling the limits
+	// lookup uses; the first entry that knows the model decides (a known,
+	// chat-capable model reports "", which is authoritative).
+	var registryHint string
+	if p.modelInfo != nil {
+		for _, u := range p.modelsDevURLsFor(ref) {
+			if protocol, known := p.modelInfo.Protocol(u, ref.ID); known {
+				registryHint = protocol
+				break
+			}
+		}
+	}
+	return resolveProtocol(override, api, catalogHint, registryHint, baseURL)
+}
+
+// currentProtocol resolves the wire dialect for the currently selected
+// model. Thread-safe.
+func (p *OpenAIProvider) currentProtocol() WireProtocol {
+	return p.protocolFor(p.CurrentModelRef())
+}
+
 // SetProfiles replaces the registered provider set at runtime (the web
 // settings modal's provider_save/provider_delete). The profile client sets
 // are rebuilt and the catalog/routing caches are invalidated so the next
@@ -595,11 +765,14 @@ func (p *OpenAIProvider) SetProfiles(profiles []ProviderProfile) error {
 		if name == "" {
 			name = "default"
 		}
+		wireAPI, _ := ParseWireProtocol(pr.API)
 		built = append(built, buildProfileClients(providerProfile{
-			name:    name,
-			baseURL: strings.TrimSpace(pr.BaseURL),
-			apiKey:  pr.APIKey,
-			model:   pr.Model,
+			name:           name,
+			baseURL:        strings.TrimSpace(pr.BaseURL),
+			apiKey:         pr.APIKey,
+			model:          pr.Model,
+			api:            wireAPI,
+			modelOverrides: pr.ModelOverrides,
 		}, p.sessionHdr))
 	}
 	p.invalidatePropsCaps()
@@ -611,6 +784,8 @@ func (p *OpenAIProvider) SetProfiles(profiles []ProviderProfile) error {
 	p.modelsCachedAt = time.Time{}
 	p.modelProfile = nil
 	p.modelClient = make(map[ModelRef]*openai.Client)
+	p.modelWire = make(map[ModelRef]WireProtocol)
+	p.overrideClients = make(map[string]*openai.Client)
 	p.modelsFetchFailedAt = time.Time{}
 	// The current model's routing key must name a profile that still
 	// exists: a model whose provider was removed/renamed cannot keep

@@ -177,9 +177,54 @@ func TestClientForModelNonOpenCodeUsesPrimaryClient(t *testing.T) {
 	}
 }
 
-// writeModelsDevRegistry writes a models.dev-style registry JSON to path.
+// writeModelsDevRegistry writes a models.dev registry JSON to path.
+//
+// Fixtures are written in the compact legacy form (a provider-level "api" URL
+// and reasoning_options arrays); the resolver parses the v2 shape, so this
+// converts: every model carries its own api map, and reasoning effort lives
+// under capabilities.reasoning.effort. Converting here keeps every existing
+// fixture readable while exercising the current registry format.
 func writeModelsDevRegistry(t *testing.T, path string, reg map[string]any) {
 	t.Helper()
+	for _, pv := range reg {
+		pm, ok := pv.(map[string]any)
+		if !ok {
+			continue
+		}
+		baseURL, _ := pm["api"].(string)
+		delete(pm, "api")
+		models, _ := pm["models"].(map[string]any)
+		for _, mv := range models {
+			mm, ok := mv.(map[string]any)
+			if !ok {
+				continue
+			}
+			if baseURL != "" {
+				if _, has := mm["api"]; !has {
+					mm["api"] = map[string]any{
+						"chat-completions": map[string]any{"base_url": baseURL},
+					}
+				}
+			}
+			if ro, ok := mm["reasoning_options"].([]map[string]any); ok {
+				var efforts []string
+				for _, opt := range ro {
+					if opt["type"] != "effort" {
+						continue
+					}
+					if values, ok := opt["values"].([]string); ok {
+						efforts = append(efforts, values...)
+					}
+				}
+				delete(mm, "reasoning_options")
+				if len(efforts) > 0 {
+					mm["capabilities"] = map[string]any{
+						"reasoning": map[string]any{"effort": efforts},
+					}
+				}
+			}
+		}
+	}
 	b, err := json.Marshal(reg)
 	if err != nil {
 		t.Fatal(err)

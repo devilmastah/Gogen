@@ -41,7 +41,7 @@ func newAgent(cfg *config.Config, isGlobalMode bool, restoreSession bool) (*agen
 	// list and the web model picker both aggregate every endpoint, and each
 	// model routes to its owning endpoint.
 	provider := llm.NewOpenAIProviderWithProfiles(
-		llm.ProviderProfiles(cfg.OpenAIKey, cfg.OpenAIModel, cfg.OpenAIURL, cfg.OpenAIProviders),
+		llm.ProviderProfiles(cfg.OpenAIKey, cfg.OpenAIModel, cfg.OpenAIURL, cfg.OpenAIAPI, cfg.OpenAIProviders),
 		cfg.OpenAIModel, cfg.WorkingDir, nil)
 
 	// Derive a stable prompt-cache key from the working directory so

@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -369,15 +369,8 @@ func effortRegistryAt(t *testing.T, api string, models map[string][]string) *mod
 		}
 		modelsMap[id] = entry
 	}
-	dir := t.TempDir()
-	cache := dir + "/models.json"
-	b, err := json.Marshal(reg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(cache, b, 0o644); err != nil {
-		t.Fatal(err)
-	}
+	cache := filepath.Join(t.TempDir(), "models.json")
+	writeModelsDevRegistry(t, cache, reg)
 	return modelinfo.NewResolver(cache)
 }
 
