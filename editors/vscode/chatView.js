@@ -11,10 +11,8 @@ class ChatViewProvider {
   resolveWebviewView(view) {
     this.view = view;
     view.webview.options = { enableScripts: true };
-    view.webview.html = chatHtml(view.webview);
     view.webview.onDidReceiveMessage((msg) => this.onWebview(msg));
-    this.unsubscribe = this.host.subscribe((event) => this.post(event));
-    this.host.replayPathApproval();
+    view.webview.html = chatHtml(view.webview);
     view.onDidChangeVisibility(() => {
       if (view.visible && !this.host.sidecar) {
         this.host.ensureStarted().catch(() => {});
@@ -27,12 +25,42 @@ class ChatViewProvider {
       }
       this.view = null;
     });
-    this.host.ensureStarted().catch(() => {});
+  }
+
+  async showAction(action) {
+    this.host.resumeDone = true;
+    await vscode.commands.executeCommand("gogen.chat.focus");
+    if (!this.unsubscribe) {
+      this.pendingAction = action;
+      return;
+    }
+    return this.onWebview({ type: action });
   }
 
   onWebview(msg) {
     if (!msg) {
       return;
+    }
+    if (msg.type === "ready") {
+      if (this.unsubscribe) this.unsubscribe();
+      this.unsubscribe = this.host.subscribe((event) => this.post(event));
+      this.host.replayPathApproval();
+      const action = this.pendingAction;
+      this.pendingAction = null;
+      // The board may already have started the sidecar before chat opened.
+      return this.host.attachChat().then(() => {
+        if (action) return this.onWebview({ type: action });
+      }).catch((err) => this.post({ type: "notice", text: err.message }));
+    }
+    if (msg.type === "newChat" || msg.type === "chatHistory" || msg.type === "openChat" || msg.type === "forkChat") {
+      this.host.resumeDone = true;
+      return this.host.ensureStarted().then(() => {
+        if (msg.type === "newChat") return this.host.newChat();
+        if (msg.type === "openChat") return this.host.openSession(msg.id);
+        if (msg.type === "forkChat") return this.host.switchChat({ type: "session_fork", messageIndex: msg.id });
+        this.post({ type: "showHistory" });
+        this.host.listChats();
+      }).catch((err) => this.post({ type: "notice", kind: "sessions", text: err.message }));
     }
     if (msg.type === "send") {
       const text = String(msg.text || "").trim();
@@ -40,18 +68,12 @@ class ChatViewProvider {
         return;
       }
       const queueId = typeof msg.queueId === "string" ? msg.queueId : "";
-      this.host.ensureStarted().then(() => {
-        try {
-          this.host.sendChat(text, queueId);
-        } catch (err) {
-          this.post({ type: "notice", text: err.message });
-          this.post({ type: "restoreInput", text, queueId });
-        }
+      return this.host.ensureStarted().then(() => {
+        this.host.sendChat(text, queueId, msg.chatId);
       }).catch((err) => {
         this.post({ type: "notice", text: err.message || String(err) });
-        this.post({ type: "restoreInput", text, queueId });
+        this.post({ type: "restoreInput", text, queueId, chatId: msg.chatId });
       });
-      return;
     }
     if (msg.type === "pickModel") {
       vscode.commands.executeCommand("gogen.pickModel");
@@ -135,7 +157,20 @@ class ChatViewProvider {
     }
     if (msg.type === "pathAnswer") {
       this.host.answerPath(msg.id, msg.allow === true);
+      return;
     }
+    if (msg.type === "openFile") {
+      this.host.openChatFile(msg.path, msg.line, msg.end);
+      return;
+    }
+    if (msg.type === "copiedText") {
+      const text = String(msg.text || "");
+      if (text) vscode.env.clipboard.writeText(text);
+    }
+  }
+
+  copySelection() {
+    this.post({ type: "copySelection" });
   }
 
   post(msg) {
@@ -172,20 +207,26 @@ function chatHtml(webview) {
   }
   button { font: inherit; cursor: pointer; }
   button:disabled { opacity: 0.45; cursor: default; }
+  button:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: -1px; }
   #top {
     position: relative;
     z-index: 2;
     display: flex;
     align-items: center;
-    gap: 8px;
-    padding: 10px 10px 2px;
+    gap: 2px;
+    padding: 7px 8px 7px 12px;
+    border-bottom: 1px solid var(--vscode-sideBarSectionHeader-border, var(--vscode-panel-border));
   }
   #brand { flex: 1; min-width: 0; }
-  .mark {
-    font-size: 11px;
-    font-weight: 650;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
+  #chat-title, .chat-label {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  #chat-title {
+    font-weight: 600;
+    line-height: 18px;
   }
   #status {
     display: block;
@@ -198,6 +239,57 @@ function chatHtml(webview) {
     text-overflow: ellipsis;
   }
   #status.error { color: var(--vscode-errorForeground); }
+  #top .icon { color: var(--vscode-foreground); }
+  #history-btn[aria-expanded="true"] { background: var(--vscode-toolbar-activeBackground); }
+  #history {
+    position: absolute;
+    top: calc(100% + 3px);
+    right: 8px;
+    width: min(390px, calc(100% - 16px));
+    padding: 5px;
+    border: 1px solid var(--vscode-widget-border, var(--vscode-panel-border));
+    border-radius: 9px;
+    background: var(--vscode-quickInput-background, var(--vscode-editorWidget-background));
+    color: var(--vscode-quickInput-foreground, var(--vscode-foreground));
+    box-shadow: 0 6px 18px var(--vscode-widget-shadow);
+  }
+  #history-search {
+    width: 100%;
+    box-sizing: border-box;
+    border-radius: 5px;
+    border: 1px solid var(--vscode-input-border, transparent);
+    font: inherit;
+    padding: 6px 8px;
+    color: var(--vscode-input-foreground);
+    background: var(--vscode-input-background);
+  }
+  #history-search:focus { outline: 1px solid var(--vscode-focusBorder); }
+  #history-list { max-height: min(52vh, 360px); overflow-y: auto; }
+  .chat-row {
+    display: flex;
+    align-items: center;
+    width: 100%;
+    gap: 8px;
+    padding: 7px 8px;
+    border: 0;
+    border-radius: 5px;
+    color: inherit;
+    background: transparent;
+    text-align: left;
+  }
+  .chat-row:hover, .chat-row:focus-visible { background: var(--vscode-list-hoverBackground); }
+  .chat-row[aria-current="true"] { background: var(--vscode-list-inactiveSelectionBackground); }
+  .chat-label { flex: 1; min-width: 0; }
+  .chat-meta, .section-label { color: var(--vscode-descriptionForeground); font-size: 11px; }
+  .section-label { padding: 8px; font-weight: 600; }
+  #history-new { margin-top: 4px; color: var(--vscode-textLink-foreground); }
+  #recent { display: none; }
+  #log:empty + #recent:not([hidden]) {
+    display: block;
+    padding: 0 12px 14px;
+    max-height: 38%;
+    overflow: auto;
+  }
   #menu-btn, .icon {
     display: inline-flex;
     align-items: center;
@@ -219,7 +311,7 @@ function chatHtml(webview) {
   #think { width: auto; padding: 0 6px; }
   #menu {
     position: absolute;
-    top: 36px;
+    top: 100%;
     right: 8px;
     z-index: 5;
     display: flex;
@@ -263,19 +355,14 @@ function chatHtml(webview) {
     align-items: center;
     justify-content: center;
   }
-  #log:empty::before {
-    content: "Ask about this folder.";
-    color: var(--vscode-descriptionForeground);
-    font-size: 13px;
-  }
   .msg { white-space: pre-wrap; word-break: break-word; line-height: 1.45; }
   .user {
     align-self: flex-end;
     max-width: 88%;
     padding: 8px 10px;
-    border-radius: 14px 14px 4px 14px;
-    background: color-mix(in srgb, var(--vscode-button-background) 18%, var(--vscode-input-background));
-    border: 1px solid color-mix(in srgb, var(--vscode-button-background) 35%, transparent);
+    border-radius: 12px;
+    background: color-mix(in srgb, var(--vscode-foreground) 6%, var(--vscode-sideBar-background));
+    border: 1px solid color-mix(in srgb, var(--vscode-foreground) 9%, transparent);
   }
   /* Queued sends sit outside the scrolling transcript, so a later token
      cannot push them up into the reply that is still being written. */
@@ -309,6 +396,60 @@ function chatHtml(webview) {
     border-radius: 12px 12px 12px 4px;
     background: color-mix(in srgb, var(--vscode-foreground) 7%, transparent);
     line-height: 1.5;
+    white-space: normal;
+  }
+  .assistant p { margin: 0 0 0.55em; }
+  .assistant p:last-child { margin-bottom: 0; }
+  .assistant .md-h { font-weight: 650; margin-top: 0.7em; }
+  .assistant ul, .assistant ol { margin: 0.15em 0 0.55em; padding-left: 1.15em; }
+  .assistant li { margin: 0.12em 0; }
+  .assistant code {
+    font-family: var(--vscode-editor-font-family);
+    font-size: 12px;
+    padding: 0 4px;
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--vscode-foreground) 10%, transparent);
+  }
+  .assistant pre {
+    margin: 0.35em 0;
+    padding: 8px;
+    overflow: auto;
+    border-radius: 8px;
+    background: var(--vscode-editor-background);
+    border: 1px solid color-mix(in srgb, var(--vscode-foreground) 12%, transparent);
+  }
+  .assistant pre code { background: none; padding: 0; }
+  .assistant .file-link {
+    font: inherit;
+    font-family: var(--vscode-editor-font-family);
+    font-size: 12px;
+    color: var(--vscode-textLink-foreground);
+    background: color-mix(in srgb, var(--vscode-textLink-foreground) 14%, transparent);
+    border: 0;
+    border-radius: 4px;
+    padding: 0 4px;
+    cursor: pointer;
+  }
+  .assistant .file-link:hover { text-decoration: underline; }
+  .assistant .md-table {
+    overflow-x: auto;
+    margin: 0.35em 0 0.55em;
+  }
+  .assistant table {
+    border-collapse: collapse;
+    width: max-content;
+    max-width: 100%;
+    font-size: 12px;
+  }
+  .assistant th, .assistant td {
+    border: 1px solid color-mix(in srgb, var(--vscode-foreground) 18%, transparent);
+    padding: 3px 6px;
+    text-align: left;
+    vertical-align: top;
+  }
+  .assistant th {
+    font-weight: 650;
+    background: color-mix(in srgb, var(--vscode-foreground) 8%, transparent);
   }
   .thinking {
     align-self: stretch;
@@ -363,7 +504,7 @@ function chatHtml(webview) {
   }
   #tools[hidden] { display: none; }
   .notice { color: var(--vscode-descriptionForeground); font-size: 12px; }
-  #near {
+  #condensed {
     display: flex;
     gap: 6px;
     align-items: center;
@@ -373,9 +514,9 @@ function chatHtml(webview) {
     font-size: 12px;
     background: var(--vscode-inputValidation-warningBackground, var(--vscode-editorWarning-background));
   }
-  #near[hidden] { display: none; }
-  #near span { flex: 1; }
-  #near button, #dismiss {
+  #condensed[hidden] { display: none; }
+  #condensed span { flex: 1; overflow-wrap: anywhere; }
+  #dismiss {
     border: 0;
     border-radius: 6px;
     padding: 2px 8px;
@@ -604,13 +745,25 @@ function chatHtml(webview) {
 </div>
 <div id="top">
   <div id="brand">
-    <div class="mark">gogen</div>
-    <div id="status">Starting…</div>
+    <div id="chat-title" aria-live="polite">New Chat</div>
+    <div id="status" role="status">Starting…</div>
   </div>
-  <button id="menu-btn" type="button" aria-label="More" aria-expanded="false" title="Settings, board, folder">
+  <button id="new-chat" class="icon" type="button" aria-label="New Chat" title="New Chat" disabled>
+    <svg viewBox="0 0 16 16" width="16" height="16" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><path d="M8 2v12M2 8h12"/></svg>
+  </button>
+  <button id="history-btn" class="icon" type="button" aria-label="Chat History" aria-expanded="false" aria-controls="history" title="Chat History" disabled>
+    <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M1.5 2.7V6h3.3M1.9 6a6.2 6.2 0 1 1 .2 4.5M8 4.6V8l2.4 1.6"/></svg>
+  </button>
+  <section id="history" aria-label="Chat History" hidden>
+    <input id="history-search" type="search" aria-label="Search chats" placeholder="Search chats…" autocomplete="off">
+    <button id="history-new" class="chat-row" type="button">＋ New Chat</button>
+    <div id="history-list" aria-live="polite"></div>
+  </section>
+  <button id="menu-btn" type="button" aria-label="More" aria-expanded="false" title="Compact context, settings, board, folder">
     <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><circle cx="3.5" cy="8" r="1.15" fill="currentColor"/><circle cx="8" cy="8" r="1.15" fill="currentColor"/><circle cx="12.5" cy="8" r="1.15" fill="currentColor"/></svg>
   </button>
   <div id="menu" hidden>
+    <button id="compact" type="button" disabled>Compact context</button>
     <button id="settings" type="button">Settings</button>
     <button id="board" type="button">Board</button>
     <button id="workspace" type="button">Folder</button>
@@ -618,16 +771,16 @@ function chatHtml(webview) {
 </div>
 <div id="stage">
 <div id="log"></div>
+<section id="recent" aria-label="Recent chats" hidden></section>
 <div id="queue"></div>
 <button id="tools" type="button" hidden>Hide tools</button>
-<div id="near" hidden>
-  <span>Context is nearly full.</span>
-  <button id="compact" type="button">Compact</button>
+<div id="condensed" role="status" hidden>
+  <span></span>
   <button id="dismiss" type="button">Dismiss</button>
 </div>
 <form id="form">
   <div id="box">
-    <textarea id="input" rows="1" placeholder="Message gogen"></textarea>
+    <textarea id="input" rows="1" aria-label="Message GoGen" placeholder="Ask a question or describe a change…"></textarea>
     <div id="row">
       <button id="mode" class="pill" type="button" disabled><span id="mode-label">Act</span></button>
       <button id="model" class="pill" type="button" disabled title="Choose a model"><span id="model-label">Choose a model</span></button>
@@ -638,7 +791,7 @@ function chatHtml(webview) {
         <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="currentColor" d="M8.1 1.8a5.7 5.7 0 1 0 6.1 7.2A4.5 4.5 0 0 1 8.1 1.8z"/></svg>
         <span id="think-label">Off</span>
       </button>
-      <button id="cancel" class="icon" type="button" hidden title="Cancel">
+      <button id="cancel" class="icon" type="button" hidden title="Cancel (Esc)">
         <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><rect x="4" y="4" width="8" height="8" rx="1.4" fill="currentColor"/></svg>
       </button>
       <button id="send" type="submit" disabled title="Send" aria-label="Send">
@@ -702,19 +855,33 @@ function setIndexSpin(phase, line) {
 }
 const ctxLabel = document.getElementById("ctx-label");
 const ring = document.getElementById("ring");
-const nearEl = document.getElementById("near");
+const condensedEl = document.getElementById("condensed");
 const menu = document.getElementById("menu");
 const menuBtn = document.getElementById("menu-btn");
+const chatTitle = document.getElementById("chat-title");
+const newChatBtn = document.getElementById("new-chat");
+const historyBtn = document.getElementById("history-btn");
+const historyPanel = document.getElementById("history");
+const historySearch = document.getElementById("history-search");
+const historyList = document.getElementById("history-list");
+const recent = document.getElementById("recent");
+const drafts = new Map();
+let chatId = "";
+let chats = [];
+let switching = false;
+let historyLoading = false;
+let historyTimer;
 const toolToggle = document.getElementById("tools");
 const savedView = vscodeApi.getState() || {};
 let toolsCollapsed = !!savedView.toolsCollapsed;
 let live = null;
 let connReady = false;
 let currentModel = "";
+let currentProvider = "default";
 let currentMode = "act";
 let contextData = null;
 let catalog = [];
-let compactDismissed = false;
+let lastCondensed = "";
 let turnActive = false;
 let serverQueue = [];
 
@@ -786,14 +953,131 @@ function pendingSendsTracker() {
 
 const pending = pendingSendsTracker();
 
+function setChatTitle(text) {
+  const title = String(text || "").replace(/\\s+/g, " ").trim().slice(0, 120) || "New Chat";
+  chatTitle.textContent = title;
+  chatTitle.title = title;
+}
+
+function closeHistory() {
+  clearTimeout(historyTimer);
+  historyPanel.hidden = true;
+  historyBtn.setAttribute("aria-expanded", "false");
+}
+
+function chatAction(type, id) {
+  if (switching) return;
+  closeHistory();
+  setMenu(false);
+  if (type === "openChat" && id === chatId) {
+    input.focus();
+    return;
+  }
+  vscodeApi.postMessage({ type, id });
+}
+
+function chatRow(item) {
+  const row = document.createElement("button");
+  row.type = "button";
+  row.className = "chat-row";
+  row.disabled = switching;
+  const label = document.createElement("span");
+  label.className = "chat-label";
+  label.textContent = item.label || "Untitled chat";
+  const meta = document.createElement("span");
+  meta.className = "chat-meta";
+  const date = new Date(item.updatedAt);
+  const valid = Number.isFinite(date.getTime());
+  const today = valid && date.toDateString() === new Date().toDateString();
+  const when = !valid ? "" : today
+    ? date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+    : date.toLocaleDateString([], { month: "short", day: "numeric" });
+  const current = item.id === chatId;
+  row.setAttribute("aria-current", String(current));
+  meta.textContent = current ? "Current" : item.running ? "Running" : when;
+  row.title = label.textContent + (valid ? " · " + date.toLocaleString() : "");
+  row.append(label, meta);
+  row.addEventListener("click", () => chatAction("openChat", item.id));
+  return row;
+}
+
+function paintChats() {
+  const others = chats.filter((item) => item.id !== chatId).slice(0, 3);
+  recent.hidden = !others.length;
+  const heading = document.createElement("div");
+  heading.className = "section-label";
+  heading.textContent = "Recent chats";
+  recent.replaceChildren(heading, ...others.map(chatRow));
+  if (historyPanel.hidden) return;
+  const query = historySearch.value.trim().toLowerCase();
+  const rows = chats.filter((item) => (item.label || "Untitled chat").toLowerCase().includes(query));
+  historyList.replaceChildren(...rows.map(chatRow));
+  if (!rows.length) {
+    const note = document.createElement("div");
+    note.className = "section-label";
+    note.textContent = historyLoading ? "Loading chats…" : query ? "No matching chats" : "No saved chats yet";
+    historyList.append(note);
+  }
+}
+
+function showHistory() {
+  setMenu(false);
+  historyPanel.hidden = false;
+  historyBtn.setAttribute("aria-expanded", "true");
+  historySearch.value = "";
+  historyLoading = true;
+  paintChats();
+  historySearch.focus();
+  clearTimeout(historyTimer);
+  historyTimer = setTimeout(() => {
+    historyLoading = false;
+    if (!chats.length) historyList.textContent = "Could not load chats. Try again.";
+  }, 10000);
+}
+
+function changeChat(id) {
+  if (id === chatId) return;
+  const previous = chatId;
+  if (previous && input.value) drafts.set(previous, input.value);
+  chatId = id;
+  if (previous) {
+    input.value = drafts.get(id) || "";
+    drafts.delete(id);
+    fitInput();
+  }
+  closeHistory();
+  setChatTitle("");
+  serverQueue = [];
+  contextData = null;
+  setModel();
+  lastCondensed = "";
+  condensedEl.hidden = true;
+  paintContext();
+  setTurn(false);
+  renderHistory([]);
+  paintChats();
+  refreshSend();
+}
+
 function setStatus(state, text) {
   status.textContent = text;
   status.className = state === "error" || state === "closed" ? "error" : "";
   connReady = state === "ready";
   if (state === "starting") {
+    closeHistory();
+    drafts.clear();
+    chats = [];
+    recent.hidden = true;
+    switching = false;
+    chatId = "";
+    setChatTitle("");
+    serverQueue = [];
+    renderHistory([]);
     contextData = null;
     catalog = [];
-    compactDismissed = false;
+    setModel();
+    lastCondensed = "";
+    condensedEl.hidden = true;
     paintContext();
     setTurn(false);
   }
@@ -814,47 +1098,43 @@ function formatCost(usd) {
   return "$" + usd.toFixed(2);
 }
 
-function catalogLimit() {
-  const row = catalog.find((m) => m && m.id === currentModel && m.current) || catalog.find((m) => m && m.id === currentModel);
-  return (row && row.contextLimit) || 0;
-}
-
-function catalogPricing() {
-  const row = catalog.find((m) => m && m.id === currentModel && m.current) || catalog.find((m) => m && m.id === currentModel);
-  if (!row || (!row.inputPricePer1M && !row.outputPricePer1M)) return null;
-  return row;
-}
-
 function paintContext() {
   const data = contextData || {};
   const used = data.usedTokens || 0;
-  let limit = data.contextLimit || 0;
-  if (!limit) limit = catalogLimit();
+  const row = catalog.find((m) => m && m.id === currentModel && (m.provider || "default") === currentProvider);
+  const limit = data.contextLimit || data.provisionalLimit || row?.contextLimit || 0;
+  const prefix = data.contextLimit ? "" : "~";
   let pct = 0;
   if (limit <= 0) {
     ctxLabel.textContent = "—";
     ctxEl.removeAttribute("data-tone");
     ctxEl.title = "Context usage unknown";
   } else if (used <= 0) {
-    ctxLabel.textContent = "—/" + formatTokens(limit);
+    ctxLabel.textContent = "—/" + prefix + formatTokens(limit);
     ctxEl.removeAttribute("data-tone");
-    ctxEl.title = "Nothing counted yet. Limit " + limit.toLocaleString() + " tokens.";
   } else {
     pct = Math.min(100, Math.round((used / limit) * 100));
-    ctxLabel.textContent = pct + "%";
+    ctxLabel.textContent = prefix + pct + "%";
     if (pct >= 90) ctxEl.setAttribute("data-tone", "danger");
     else if (pct >= 75) ctxEl.setAttribute("data-tone", "warning");
     else ctxEl.removeAttribute("data-tone");
-    ctxEl.title = contextTitle(data, limit);
   }
+  if (limit || used || data.warnNearCompact || data.contextHint) ctxEl.title = contextTitle(data, limit, row);
   ring.style.setProperty("--pct", pct + "%");
-  nearEl.hidden = compactDismissed || !data.warnNearCompact;
 }
 
-function contextTitle(data, limit) {
+function contextTitle(data, limit, price) {
   const lines = ["Context"];
-  lines.push("Used: " + formatTokens(data.usedTokens));
-  lines.push("Limit: " + formatTokens(limit));
+  if (data.warnNearCompact) lines.push("Context is nearly full.");
+  if (data.contextHint) lines.push(data.contextHint);
+  lines.push("Used: " + (data.usedTokens ? formatTokens(data.usedTokens) : "— (nothing counted yet)"));
+  if (data.usageSource || data.usedSource) lines.push("Usage source: " + (data.usageSource || data.usedSource));
+  if (limit) {
+    lines.push("Limit: " + limit.toLocaleString() + (data.contextLimit ? "" : " (provisional)"));
+    const source = data.contextSource || (!data.contextLimit && !data.provisionalLimit ? "catalog" : "");
+    if (source) lines.push("Window source: " + source);
+  }
+  if (typeof data.reserveTokens === "number") lines.push("Response reserve: " + data.reserveTokens.toLocaleString() + " tokens");
   if (data.promptTokens) lines.push("Prompt: " + formatTokens(data.promptTokens));
   if (data.completionTokens) lines.push("Completion: " + formatTokens(data.completionTokens));
   if (data.cachedTokens) lines.push("Cached: " + formatTokens(data.cachedTokens));
@@ -866,8 +1146,7 @@ function contextTitle(data, limit) {
   const turns = data.totalTurns || 0;
   if (turns || prompt) {
     lines.push("Session: " + formatTokens(prompt + completion) + " · " + turns + " turns");
-    const price = catalogPricing();
-    if (price) {
+    if (price && (price.inputPricePer1M || price.outputPricePer1M)) {
       const billable = Math.max(0, prompt - cached);
       const cost = (billable / 1e6) * (price.inputPricePer1M || 0)
         + (cached / 1e6) * (price.cachedPricePer1M || 0)
@@ -915,14 +1194,18 @@ function setRate(tokensPerSec) {
 }
 
 function refreshSend() {
-  send.disabled = !connReady || !currentModel;
-  modelBtn.disabled = !connReady;
-  modeBtn.disabled = !connReady;
-  thinkBtn.disabled = !connReady || thinkBtn.hidden;
+  const disabled = !connReady || !chatId || switching;
+  send.disabled = disabled || !currentModel;
+  newChatBtn.disabled = historyBtn.disabled = disabled;
+  document.getElementById("compact").disabled = disabled;
+  cancelBtn.disabled = disabled;
+  modelBtn.disabled = modeBtn.disabled = disabled;
+  thinkBtn.disabled = disabled || thinkBtn.hidden;
 }
 
-function setModel(label, model) {
+function setModel(label, model, provider) {
   currentModel = model || "";
+  currentProvider = provider || "default";
   const text = label || "Choose a model";
   modelLabel.textContent = text;
   modelBtn.title = text;
@@ -947,15 +1230,269 @@ function scheduleScroll() {
 // scroll-defer:end
 
 function fitInput() {
-  // Read the intrinsic content height directly; resetting height to 0px
-  // first would force an extra synchronous layout pass per keystroke.
+  if (!input.value) {
+    input.style.height = "";
+    return;
+  }
   input.style.height = Math.min(Math.max(input.scrollHeight, 52), 140) + "px";
+}
+
+function isFilePath(s) {
+  if (!s || s.length > 300 || /[\\s<>"|?*]/.test(s)) return false;
+  if (/^[a-z][a-z0-9+.-]*:\\/\\//i.test(s)) return false;
+  if (s.split("/").indexOf("..") >= 0 || s.split("\\\\").indexOf("..") >= 0) return false;
+  return /[\\\\/]/.test(s) || /\\.[A-Za-z][A-Za-z0-9]{0,9}$/.test(s);
+}
+
+function linkPlainRefs(parent) {
+  const re = /((?:[\\w.-]+[\\\\/])+[\\w.-]+\\.[A-Za-z][A-Za-z0-9]{0,9}|[\\w.-]+\\.[A-Za-z][A-Za-z0-9]{0,9})\\s+\\((?:around\\s+)?lines?\\s+(\\d+)(?:\\s*[-–—]\\s*(\\d+))?\\)/g;
+  const nodes = [];
+  parent.childNodes.forEach((node) => {
+    if (node.nodeType === 3) nodes.push(node);
+  });
+  nodes.forEach((node) => {
+    const text = node.nodeValue || "";
+    re.lastIndex = 0;
+    if (!re.test(text)) return;
+    re.lastIndex = 0;
+    const frag = document.createDocumentFragment();
+    let last = 0;
+    let m;
+    while ((m = re.exec(text))) {
+      if (m.index > last) frag.appendChild(document.createTextNode(text.slice(last, m.index)));
+      const line = Number(m[2]);
+      const end = m[3] ? Number(m[3]) : line;
+      frag.appendChild(fileButton(m[0].trim(), m[1], line, end));
+      last = m.index + m[0].length;
+    }
+    if (last < text.length) frag.appendChild(document.createTextNode(text.slice(last)));
+    node.replaceWith(frag);
+  });
+}
+
+function locateFile(code, ann) {
+  const inline = /^(.+?):(\\d+)(?:[-–—](\\d+))?$/.exec(code) || /^(.+?)#L(\\d+)(?:-L?(\\d+))?$/.exec(code);
+  if (inline && isFilePath(inline[1])) {
+    const line = Number(inline[2]);
+    const end = inline[3] ? Number(inline[3]) : line;
+    return { path: inline[1], line: line, end: end, label: inline[1] + ":" + line + (end !== line ? "-" + end : "") };
+  }
+  if (ann && isFilePath(code)) {
+    const line = Number(ann[1]);
+    const end = ann[2] ? Number(ann[2]) : line;
+    return { path: code, line: line, end: end, label: code + " " + ann[0].trim() };
+  }
+  if (isFilePath(code)) return { path: code, line: 1, end: 1, label: code };
+  return null;
+}
+
+function fileButton(label, file, line, end) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "file-link";
+  btn.textContent = label;
+  btn.dataset.path = file;
+  btn.dataset.line = String(line || 1);
+  btn.dataset.end = String(end || line || 1);
+  btn.title = "Open " + file;
+  return btn;
+}
+
+function appendInline(parent, text) {
+  const re = /(\`+)([^\`]*)\\1|\\*\\*([^*]+)\\*\\*|\\*([^*]+)\\*/g;
+  let last = 0;
+  let m;
+  while ((m = re.exec(text))) {
+    if (m.index > last) parent.appendChild(document.createTextNode(text.slice(last, m.index)));
+    if (m[1]) {
+      const after = text.slice(re.lastIndex);
+      const ann = /^\\s*\\((?:around\\s+)?lines?\\s+(\\d+)(?:\\s*[-–—]\\s*(\\d+))?\\)/.exec(after);
+      const loc = locateFile(m[2], ann);
+      if (loc) {
+        parent.appendChild(fileButton(loc.label, loc.path, loc.line, loc.end));
+        if (ann) re.lastIndex += ann[0].length;
+      } else {
+        const codeEl = document.createElement("code");
+        codeEl.textContent = m[2];
+        parent.appendChild(codeEl);
+      }
+    } else if (m[3] !== undefined) {
+      const strong = document.createElement("strong");
+      strong.textContent = m[3];
+      parent.appendChild(strong);
+    } else if (m[4] !== undefined) {
+      const em = document.createElement("em");
+      em.textContent = m[4];
+      parent.appendChild(em);
+    }
+    last = re.lastIndex;
+  }
+  if (last < text.length) parent.appendChild(document.createTextNode(text.slice(last)));
+  linkPlainRefs(parent);
+}
+
+function isTableSep(line) {
+  const s = line.trim();
+  if (s.indexOf("|") < 0 || s.indexOf("-") < 0) return false;
+  return /^\\|?\\s*:?-{3,}:?\\s*(\\|\\s*:?-{3,}:?\\s*)+\\|?$/.test(s);
+}
+
+function isTableRow(line) {
+  return line.indexOf("|") >= 0 && !isTableSep(line);
+}
+
+function tableAt(lines, i) {
+  return i + 1 < lines.length && isTableRow(lines[i]) && isTableSep(lines[i + 1]);
+}
+
+function splitCells(line) {
+  let s = line.trim();
+  if (s.charAt(0) === "|") s = s.slice(1);
+  if (s.charAt(s.length - 1) === "|") s = s.slice(0, -1);
+  return s.split("|").map((cell) => cell.trim());
+}
+
+function columnAlign(sep) {
+  return splitCells(sep).map((cell) => {
+    const t = cell.trim();
+    const left = t.charAt(0) === ":";
+    const right = t.charAt(t.length - 1) === ":";
+    if (left && right) return "center";
+    if (right) return "right";
+    return "";
+  });
+}
+
+function appendBlocks(root, text) {
+  const lines = text.split("\\n");
+  let i = 0;
+  while (i < lines.length) {
+    if (!lines[i].trim()) { i++; continue; }
+    if (tableAt(lines, i)) {
+      const align = columnAlign(lines[i + 1]);
+      const wrap = document.createElement("div");
+      wrap.className = "md-table";
+      const table = document.createElement("table");
+      const thead = document.createElement("thead");
+      const headRow = document.createElement("tr");
+      splitCells(lines[i]).forEach((cell, col) => {
+        const th = document.createElement("th");
+        if (align[col]) th.style.textAlign = align[col];
+        appendInline(th, cell);
+        headRow.appendChild(th);
+      });
+      thead.appendChild(headRow);
+      table.appendChild(thead);
+      i += 2;
+      const tbody = document.createElement("tbody");
+      while (i < lines.length && lines[i].trim() && isTableRow(lines[i])) {
+        const tr = document.createElement("tr");
+        splitCells(lines[i]).forEach((cell, col) => {
+          const td = document.createElement("td");
+          if (align[col]) td.style.textAlign = align[col];
+          appendInline(td, cell);
+          tr.appendChild(td);
+        });
+        tbody.appendChild(tr);
+        i++;
+      }
+      table.appendChild(tbody);
+      wrap.appendChild(table);
+      root.appendChild(wrap);
+      continue;
+    }
+    if (/^#{1,3}\\s+/.test(lines[i])) {
+      const h = document.createElement("p");
+      h.className = "md-h";
+      appendInline(h, lines[i].replace(/^#{1,3}\\s+/, ""));
+      root.appendChild(h);
+      i++;
+      continue;
+    }
+    if (/^\\s*[-*]\\s+/.test(lines[i])) {
+      const ul = document.createElement("ul");
+      while (i < lines.length && /^\\s*[-*]\\s+/.test(lines[i])) {
+        const li = document.createElement("li");
+        appendInline(li, lines[i].replace(/^\\s*[-*]\\s+/, ""));
+        ul.appendChild(li);
+        i++;
+      }
+      root.appendChild(ul);
+      continue;
+    }
+    if (/^\\s*\\d+[.)]\\s+/.test(lines[i])) {
+      const ol = document.createElement("ol");
+      while (i < lines.length && /^\\s*\\d+[.)]\\s+/.test(lines[i])) {
+        const li = document.createElement("li");
+        appendInline(li, lines[i].replace(/^\\s*\\d+[.)]\\s+/, ""));
+        ol.appendChild(li);
+        i++;
+      }
+      root.appendChild(ol);
+      continue;
+    }
+    const buf = [];
+    while (i < lines.length && lines[i].trim() && !tableAt(lines, i) && !/^\\s*[-*]\\s+/.test(lines[i]) && !/^\\s*\\d+[.)]\\s+/.test(lines[i]) && !/^#{1,3}\\s+/.test(lines[i])) {
+      buf.push(lines[i]);
+      i++;
+    }
+    const p = document.createElement("p");
+    buf.forEach((line, idx) => {
+      if (idx) p.appendChild(document.createElement("br"));
+      appendInline(p, line);
+    });
+    root.appendChild(p);
+  }
+}
+
+function splitFences(src) {
+  const out = [];
+  let rest = String(src || "");
+  while (rest) {
+    const open = rest.indexOf("\`\`\`");
+    if (open < 0) {
+      out.push({ text: rest });
+      break;
+    }
+    if (open > 0) out.push({ text: rest.slice(0, open) });
+    const nl = rest.indexOf("\\n", open);
+    const start = nl < 0 ? rest.length : nl + 1;
+    const close = rest.indexOf("\`\`\`", start);
+    if (close < 0) {
+      out.push({ code: true, text: rest.slice(start) });
+      break;
+    }
+    out.push({ code: true, text: rest.slice(start, close) });
+    rest = rest.slice(close + 3);
+    if (rest.charAt(0) === "\\n") rest = rest.slice(1);
+  }
+  return out;
+}
+
+function paintMarkdown(el, text) {
+  el.replaceChildren();
+  for (const block of splitFences(text)) {
+    if (block.code) {
+      const pre = document.createElement("pre");
+      const code = document.createElement("code");
+      code.textContent = block.text.replace(/\\n$/, "");
+      pre.appendChild(code);
+      el.appendChild(pre);
+      continue;
+    }
+    appendBlocks(el, block.text);
+  }
 }
 
 function add(className, text) {
   const el = document.createElement("div");
   el.className = "msg " + className;
-  el.textContent = text;
+  if (className === "assistant") {
+    el.dataset.raw = text || "";
+    paintMarkdown(el, el.dataset.raw);
+  } else {
+    el.textContent = text;
+  }
   log.appendChild(el);
   scheduleScroll();
   return el;
@@ -999,7 +1536,7 @@ function refreshToolToggle() {
   document.body.classList.toggle("tools-collapsed", toolsCollapsed);
 }
 
-function renderHistory(entries) {
+function renderHistory(entries, rewind) {
   // A full history frame follows clear_chat. Replacing the log is the clear.
   // Unanswered sends go with the old transcript. The queue rows stay:
   // session_state, which carries the queue, arrives before this frame.
@@ -1008,6 +1545,8 @@ function renderHistory(entries) {
   pending.reset();
   paintQueue();
   const cards = new Map();
+  const first = (entries || []).find((entry) => entry.role === "user" && entry.content);
+  if (first) setChatTitle(first.content);
   for (const entry of entries || []) {
     if (entry.role === "user") {
       if (entry.content) add("user", entry.content);
@@ -1027,7 +1566,24 @@ function renderHistory(entries) {
       setToolResult(card, entry.content || "", true);
     }
   }
+  if (rewind && turnActive) {
+    const box = ensureLive();
+    if (rewind.thinking) box.thinking = add("thinking", rewind.thinking);
+    if (rewind.content) box.answer = add("assistant", rewind.content);
+    box.thinkingPos = rewind.thinkingPos || 0;
+    box.contentPos = rewind.contentPos || 0;
+  }
   refreshToolToggle();
+}
+
+// The server reports cumulative UTF-16 offsets in this round. A frame
+// queued behind the attach snapshot may overlap its final characters.
+function streamDelta(box, key, msg) {
+  const pos = box[key] || 0;
+  if (!pos || !msg.pos) return msg.text;
+  if (msg.pos <= pos) return "";
+  box[key] = 0;
+  return msg.text.slice(Math.max(0, pos + msg.text.length - msg.pos));
 }
 
 function ensureLive() {
@@ -1147,6 +1703,11 @@ window.addEventListener("message", (event) => {
   }
   if (msg.type === "restoreInput") {
     // The send never reached gogen: the drawn copy goes, the draft comes back.
+    if (msg.chatId && msg.chatId !== chatId) {
+      const draft = drafts.get(msg.chatId);
+      drafts.set(msg.chatId, draft ? msg.text + "\\n\\n" + draft : msg.text);
+      return;
+    }
     if (msg.queueId) unsend(msg.queueId);
     restoreDraft(msg.text);
     paintQueue();
@@ -1156,6 +1717,29 @@ window.addEventListener("message", (event) => {
     setStatus(msg.state, msg.text);
     return;
   }
+  if (msg.type === "chat") {
+    changeChat(msg.id);
+    return;
+  }
+  if (msg.type === "switching") {
+    switching = msg.active;
+    if (switching) closeHistory();
+    refreshSend();
+    paintChats();
+    if (!switching && pathAsk.hidden) input.focus();
+    return;
+  }
+  if (msg.type === "showHistory") {
+    showHistory();
+    return;
+  }
+  if (msg.type === "chats") {
+    clearTimeout(historyTimer);
+    historyLoading = false;
+    chats = msg.items;
+    paintChats();
+    return;
+  }
   if (msg.type === "workspace") {
     const folderBtn = document.getElementById("workspace");
     folderBtn.textContent = msg.label || "Folder";
@@ -1163,9 +1747,10 @@ window.addEventListener("message", (event) => {
     return;
   }
   if (msg.type === "config" || msg.type === "models") {
-    setModel(msg.modelLabel, msg.model);
     if (msg.type === "models" && Array.isArray(msg.models)) catalog = msg.models;
     if (msg.type === "config") {
+      setModel(msg.modelLabel, msg.model, msg.modelProvider);
+      if (msg.sessionLabel) setChatTitle(msg.sessionLabel);
       if (typeof msg.codeIndexPhase === "string") {
         setIndexSpin(msg.codeIndexPhase, msg.codeIndexLine || "");
       }
@@ -1192,9 +1777,17 @@ window.addEventListener("message", (event) => {
     return;
   }
   if (msg.type === "context") {
-    if (!msg.warnNearCompact) compactDismissed = false;
+    if (msg.sessionLabel) setChatTitle(msg.sessionLabel);
     contextData = msg;
     paintContext();
+    return;
+  }
+  if (msg.type === "condensed") {
+    if (msg.text && msg.text !== lastCondensed) {
+      lastCondensed = msg.text;
+      condensedEl.querySelector("span").textContent = msg.text;
+      condensedEl.hidden = false;
+    }
     return;
   }
   if (msg.type === "stats") {
@@ -1207,7 +1800,7 @@ window.addEventListener("message", (event) => {
     return;
   }
   if (msg.type === "history") {
-    renderHistory(msg.entries);
+    renderHistory(msg.entries, msg.rewind);
     return;
   }
   if (msg.type === "queue") {
@@ -1221,25 +1814,36 @@ window.addEventListener("message", (event) => {
   if (msg.type === "thinking") {
     setTurn(true);
     const box = ensureLive();
+    const text = streamDelta(box, "thinkingPos", msg);
+    if (!text) return;
     // A tool call closed the previous bubble. This stretch is a new one,
     // placed under that call. Switching to an answer does the same.
     if (!box.thinking) {
       box.answer = null;
       box.thinking = add("thinking", "");
     }
-    box.thinking.textContent += msg.text;
+    box.thinking.textContent += text;
     scheduleScroll();
     return;
   }
   if (msg.type === "token") {
     setTurn(true);
     const box = ensureLive();
+    const text = streamDelta(box, "contentPos", msg);
+    if (!text) return;
     if (!box.answer) {
       box.thinking = null;
       box.answer = add("assistant", "");
     }
-    box.answer.textContent += msg.text;
-    scheduleScroll();
+    const answer = box.answer;
+    answer.dataset.raw = (answer.dataset.raw || "") + text;
+    if (!answer._paint) {
+      answer._paint = requestAnimationFrame(() => {
+        answer._paint = 0;
+        paintMarkdown(answer, answer.dataset.raw || "");
+        scheduleScroll();
+      });
+    }
     return;
   }
   if (msg.type === "codeIndex") {
@@ -1256,6 +1860,7 @@ window.addEventListener("message", (event) => {
   if (msg.type === "tool") {
     setTurn(true);
     const box = ensureLive();
+    box.contentPos = box.thinkingPos = 0;
     box.thinking = null;
     box.answer = null;
     box.tool = addTool(msg.name);
@@ -1269,6 +1874,7 @@ window.addEventListener("message", (event) => {
     return;
   }
   if (msg.type === "notice") {
+    if (msg.kind === "sessions") closeHistory();
     if (msg.reply) settleReply(msg.queueId, msg.text);
     if (msg.text) add("notice", msg.text);
     // A refused Send now: repainting gives the button back.
@@ -1277,6 +1883,7 @@ window.addEventListener("message", (event) => {
   }
   if (msg.type === "turnEnd") {
     live = null;
+    lastCondensed = "";
   }
 });
 
@@ -1291,7 +1898,7 @@ modeBtn.addEventListener("click", () => vscodeApi.postMessage({ type: "setMode",
 thinkBtn.addEventListener("click", () => vscodeApi.postMessage({ type: "pickThinking" }));
 cancelBtn.addEventListener("click", () => vscodeApi.postMessage({ type: "cancel" }));
 document.getElementById("compact").addEventListener("click", () => vscodeApi.postMessage({ type: "compact" }));
-document.getElementById("dismiss").addEventListener("click", () => { compactDismissed = true; nearEl.hidden = true; });
+document.getElementById("dismiss").addEventListener("click", () => { condensedEl.hidden = true; });
 document.getElementById("settings").addEventListener("click", () => vscodeApi.postMessage({ type: "openSettings" }));
 document.getElementById("board").addEventListener("click", () => vscodeApi.postMessage({ type: "openBoard" }));
 document.getElementById("workspace").addEventListener("click", () => vscodeApi.postMessage({ type: "openWorkspace" }));
@@ -1336,15 +1943,67 @@ document.getElementById("setup-mcp-on").addEventListener("click", () => {
   document.getElementById("setup-note").textContent = "Turning MCP on and restarting gogen.";
   vscodeApi.postMessage({ type: "setupMcp" });
 });
+newChatBtn.addEventListener("click", () => chatAction("newChat"));
+historyBtn.addEventListener("click", (event) => {
+  event.stopPropagation();
+  if (historyPanel.hidden) chatAction("chatHistory");
+  else closeHistory();
+});
+document.getElementById("history-new").addEventListener("click", () => chatAction("newChat"));
+historyPanel.addEventListener("click", (event) => event.stopPropagation());
+historySearch.addEventListener("input", paintChats);
+historyPanel.addEventListener("keydown", (event) => {
+  const rows = Array.from(historyList.querySelectorAll("button"));
+  if (event.key === "Enter" && event.target === historySearch) {
+    event.preventDefault();
+    if (rows.length) rows[0].click();
+  } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+    event.preventDefault();
+    const next = rows.indexOf(event.target) + (event.key === "ArrowDown" ? 1 : -1);
+    (rows[next] || historySearch).focus();
+  }
+});
 menuBtn.addEventListener("click", (event) => {
   event.stopPropagation();
+  closeHistory();
   setMenu(menu.hidden);
 });
-document.addEventListener("click", () => setMenu(false));
+document.addEventListener("click", () => {
+  setMenu(false);
+  closeHistory();
+});
 document.getElementById("form").addEventListener("submit", (event) => {
   event.preventDefault();
   const text = input.value.trim();
-  if (!text || send.disabled) return;
+  if (!text || switching) return;
+  // Typed session commands sent as ordinary messages can interrupt the
+  // running turn. Use the same non-cancelling operations as navigation.
+  const command = /^\\/?(new|sessions|resume|fork)(?: +(.+))?$/i.exec(text);
+  const name = command?.[1].toLowerCase();
+  const arg = command?.[2] || "";
+  if (name === "new" || name === "sessions" || (name === "resume" && /^\\S+$/.test(arg) && arg !== "del")) {
+    input.value = "";
+    fitInput();
+    if (name === "resume") chatAction("openChat", arg);
+    else chatAction(name === "new" ? "newChat" : "chatHistory");
+    return;
+  }
+  if (name === "fork") {
+    const index = !arg || arg === "last" ? -1 : /^\\d+$/.test(arg) ? Number(arg) : NaN;
+    if (Number.isSafeInteger(index)) {
+      input.value = "";
+      fitInput();
+      chatAction("forkChat", index);
+      return;
+    }
+    // The dedicated fork operation only accepts an index or "last".
+    if (turnActive) {
+      add("notice", "Wait for this turn to finish before using that fork selector.");
+      return;
+    }
+  }
+  if (send.disabled) return;
+  if (!log.querySelector(".user") && !text.startsWith("/")) setChatTitle(text);
   const id = newQueueId();
   pending.add(id, text);
   if (turnActive) {
@@ -1357,7 +2016,7 @@ document.getElementById("form").addEventListener("submit", (event) => {
     const el = add("user", text);
     el.dataset.qid = id;
   }
-  vscodeApi.postMessage({ type: "send", text, queueId: id });
+  vscodeApi.postMessage({ type: "send", text, queueId: id, chatId });
   input.value = "";
   fitInput();
 });
@@ -1477,6 +2136,49 @@ function settleReply(queueId, text) {
   }
   paintQueue();
 }
+window.addEventListener("message", (event) => {
+  const msg = event.data || {};
+  if (msg.type !== "copySelection") return;
+  let text = "";
+  if (document.activeElement === input) {
+    const start = input.selectionStart;
+    const end = input.selectionEnd;
+    if (start !== end) text = input.value.slice(start, end);
+  }
+  if (!text) {
+    const sel = window.getSelection();
+    if (sel && !sel.isCollapsed) text = sel.toString();
+  }
+  if (text) vscodeApi.postMessage({ type: "copiedText", text });
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || event.repeat) return;
+  if (!pathAsk.hidden) return;
+  if (!historyPanel.hidden) {
+    event.preventDefault();
+    closeHistory();
+    historyBtn.focus();
+    return;
+  }
+  if (!menu.hidden) {
+    setMenu(false);
+    event.preventDefault();
+    return;
+  }
+  if (!turnActive || switching) return;
+  event.preventDefault();
+  vscodeApi.postMessage({ type: "cancel" });
+});
+log.addEventListener("click", (event) => {
+  const btn = event.target && event.target.closest ? event.target.closest(".file-link") : null;
+  if (!btn) return;
+  vscodeApi.postMessage({
+    type: "openFile",
+    path: btn.dataset.path,
+    line: Number(btn.dataset.line) || 1,
+    end: Number(btn.dataset.end) || Number(btn.dataset.line) || 1,
+  });
+});
 input.addEventListener("input", fitInput);
 input.addEventListener("keydown", (event) => {
   if (event.key === "Enter" && !event.shiftKey) {
@@ -1489,9 +2191,11 @@ document.getElementById("path-deny").addEventListener("click", () => answerPath(
 pathAsk.addEventListener("keydown", (event) => {
   if (event.key === "Escape") {
     event.preventDefault();
+    event.stopPropagation();
     answerPath(false);
   }
 });
+vscodeApi.postMessage({ type: "ready" });
 </script>
 </body>
 </html>`;

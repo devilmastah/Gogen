@@ -104,14 +104,24 @@ class Sidecar {
         reject(new Error("chat socket failed"));
       });
       ws.addEventListener("message", (ev) => {
+        if (this.ws !== ws) return;
         let msg;
         try {
           msg = JSON.parse(String(ev.data));
         } catch {
           return;
         }
-        if (msg.sessionId) {
+        // The handshake/resume/attach commits on session_state; new/fork
+        // commits on clear_chat. A response (including focus_pane) is not
+        // an attachment. Delayed config/history frames cannot re-key us.
+        if (msg.sessionId && (msg.type === "session_state" || msg.type === "clear_chat")) {
+          const previous = this.sessionId;
           this.sessionId = msg.sessionId;
+          // VS Code has one pane. Release its old subscription only after
+          // the server switched; session_close would cancel a running turn.
+          if (previous && previous !== this.sessionId && ws.readyState === WebSocket.OPEN) {
+            this.sendRaw({ type: "session_detach", sessionId: previous });
+          }
           if (this._resolveSession) {
             clearTimeout(this._sessionTimer);
             this._resolveSession();
@@ -123,6 +133,7 @@ class Sidecar {
       ws.addEventListener("close", () => {
         if (this.ws === ws) {
           this.ws = null;
+          this.emit({ type: "status", state: "closed", text: "Chat disconnected. Restart GoGen to reconnect." });
         }
       });
     });

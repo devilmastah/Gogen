@@ -240,6 +240,7 @@ func wsHandleListModels(req *wsRequest) {
 		currentRef := rt.agent.CurrentModelRef()
 		_ = ws.writeJSON(WSMessage{
 			Type:          "models",
+			SessionID:     rt.agent.SessionID,
 			Model:         currentRef.WireID(),
 			ModelProvider: currentRef.ProfileName(),
 			Models:        s.modelEntries(models),

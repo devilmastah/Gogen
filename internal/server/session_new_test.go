@@ -29,9 +29,13 @@ func TestNewSessionCreatesAndReKeys(t *testing.T) {
 	}
 	readUntil(t, conn, 5*time.Second, func(m WSMessage) bool { return m.Type == "response" })
 	readUntil(t, conn, 5*time.Second, func(m WSMessage) bool { return m.Type == "clear_chat" })
-	readUntil(t, conn, 5*time.Second, func(m WSMessage) bool { return m.Type == "history" })
+	history := readUntil(t, conn, 5*time.Second, func(m WSMessage) bool { return m.Type == "history" })
+	usage := readUntil(t, conn, 5*time.Second, func(m WSMessage) bool { return m.Type == "context" })
 	cfg := configAfterClear(t, conn, sessionA)
 	sessionB := cfg.SessionID
+	if history.SessionID != sessionB || usage.SessionID != sessionB {
+		t.Fatalf("new session %q received history for %q and context for %q", sessionB, history.SessionID, usage.SessionID)
+	}
 	if _, ok := s.registry.get(sessionB); !ok {
 		t.Fatal("session_new did not register the new session")
 	}

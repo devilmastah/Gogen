@@ -13,6 +13,9 @@ function activate(context) {
     vscode.window.registerWebviewViewProvider("gogen.chat", provider, {
       webviewOptions: { retainContextWhenHidden: true },
     }),
+    vscode.commands.registerCommand("gogen.newChat", () => provider.showAction("newChat")),
+    vscode.commands.registerCommand("gogen.chatHistory", () => provider.showAction("chatHistory")),
+    vscode.commands.registerCommand("gogen.copySelection", () => provider.copySelection()),
     vscode.commands.registerCommand("gogen.restart", () => host.restart()),
     vscode.commands.registerCommand("gogen.pickModel", () => chooseModel(host)),
     vscode.commands.registerCommand("gogen.workspace", () => chooseWorkspace(host)),

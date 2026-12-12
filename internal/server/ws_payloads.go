@@ -232,7 +232,8 @@ func (s *Server) writeSessionCommandResult(ws *wsConn, ctx context.Context, rt *
 		accum := a.SnapshotUsageAccum()
 		applyContextStats(&cfg, stats, &accum)
 		fillModelPricing(a, &cfg)
-		ctxMsg := WSMessage{Type: "context"}
+		// This probe may finish after the client has switched chats again.
+		ctxMsg := WSMessage{Type: "context", SessionID: cfg.SessionID}
 		applyContextStats(&ctxMsg, stats, &accum)
 		_ = ws.writeJSON(ctxMsg)
 		_ = ws.writeJSON(cfg)

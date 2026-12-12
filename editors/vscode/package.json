@@ -20,6 +20,8 @@
   "categories": ["Machine Learning", "Other"],
   "activationEvents": [
     "onView:gogen.chat",
+    "onCommand:gogen.newChat",
+    "onCommand:gogen.chatHistory",
     "onCommand:gogen.pickModel",
     "onCommand:gogen.workspace",
     "onCommand:gogen.settings",
@@ -54,6 +56,16 @@
     },
     "commands": [
       {
+        "command": "gogen.newChat",
+        "title": "GoGen: New Chat",
+        "icon": "$(add)"
+      },
+      {
+        "command": "gogen.chatHistory",
+        "title": "GoGen: Chat History",
+        "icon": "$(history)"
+      },
+      {
         "command": "gogen.pickModel",
         "title": "GoGen: Choose Model"
       },
@@ -72,6 +84,24 @@
       {
         "command": "gogen.restart",
         "title": "GoGen: Restart sidecar"
+      },
+      {
+        "command": "gogen.copySelection",
+        "title": "GoGen: Copy selection"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "gogen.newChat",
+        "key": "ctrl+n",
+        "mac": "cmd+n",
+        "when": "focusedView == 'gogen.chat' && !inQuickOpen"
+      },
+      {
+        "command": "gogen.copySelection",
+        "key": "ctrl+c",
+        "mac": "cmd+c",
+        "when": "focusedView == 'gogen.chat' && !editorTextFocus && !terminalFocus && !inQuickOpen && !inputBoxFocus"
       }
     ],
     "configuration": {
