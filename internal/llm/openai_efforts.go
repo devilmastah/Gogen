@@ -179,7 +179,7 @@ func (p *OpenAIProvider) ProbeReasoningEfforts(ctx context.Context, ref ModelRef
 		ref = p.refForModelID(ref.ID)
 	}
 	ref = ref.Normalized()
-	baseURL := p.propsBaseURLForRef(ref)
+	baseURL, key := p.propsEndpointForRef(ref)
 	if strings.TrimSpace(baseURL) == "" {
 		return false, nil // official API: no llama.cpp capability discovery
 	}
@@ -194,7 +194,7 @@ func (p *OpenAIProvider) ProbeReasoningEfforts(ctx context.Context, ref ModelRef
 	}
 	p.effortsMu.Unlock()
 
-	efforts, err := p.probeEffortsOnce(ctx, baseURL, ref.ID)
+	efforts, err := p.probeEffortsOnce(ctx, baseURL, ref.ID, key)
 	if err != nil {
 		return false, err
 	}
@@ -224,12 +224,12 @@ func (p *OpenAIProvider) ProbeReasoningEfforts(ctx context.Context, ref ModelRef
 // reports no reasoning-effort control. Returns errEffortsUnavailable when the
 // vocabulary cannot be derived (non-llama.cpp endpoint, missing caps,
 // probe failure) — callers must not cache that state.
-func (p *OpenAIProvider) probeEffortsOnce(ctx context.Context, baseURL, modelID string) ([]string, error) {
+func (p *OpenAIProvider) probeEffortsOnce(ctx context.Context, baseURL, modelID, key string) ([]string, error) {
 	propsURL := llamaPropsURL(baseURL, modelID)
 	if propsURL == "" {
 		return nil, errEffortsUnavailable
 	}
-	status, body, err := p.propsRequest(ctx, http.MethodGet, propsURL, p.apiKeyForBaseURL(baseURL), "")
+	status, body, err := p.propsRequest(ctx, http.MethodGet, propsURL, key, "")
 	if err != nil || status != http.StatusOK {
 		return nil, errEffortsUnavailable
 	}
@@ -262,13 +262,13 @@ func (p *OpenAIProvider) probeEffortsOnce(ctx context.Context, baseURL, modelID 
 	// value. Validating templates reject it and enumerate the accepted
 	// values in the error message; non-validating templates render it
 	// (accepting any value → the default set is the pragmatic choice).
-	return p.probeEffortValuesViaApplyTemplate(ctx, baseURL, modelID)
+	return p.probeEffortValuesViaApplyTemplate(ctx, baseURL, modelID, key)
 }
 
 // probeEffortValuesViaApplyTemplate POSTs one sentinel render to llama.cpp's
 // /apply-template endpoint (template rendering only — no inference, no
 // tokens) and derives the accepted values from the outcome.
-func (p *OpenAIProvider) probeEffortValuesViaApplyTemplate(ctx context.Context, baseURL, modelID string) ([]string, error) {
+func (p *OpenAIProvider) probeEffortValuesViaApplyTemplate(ctx context.Context, baseURL, modelID, key string) ([]string, error) {
 	applyURL := llamaApplyTemplateURL(baseURL, modelID)
 	if applyURL == "" {
 		return nil, errEffortsUnavailable
@@ -284,7 +284,7 @@ func (p *OpenAIProvider) probeEffortValuesViaApplyTemplate(ctx context.Context, 
 	if err != nil {
 		return nil, errEffortsUnavailable
 	}
-	status, respBody, err := p.propsRequest(ctx, http.MethodPost, applyURL, p.apiKeyForBaseURL(baseURL), string(probeBody))
+	status, respBody, err := p.propsRequest(ctx, http.MethodPost, applyURL, key, string(probeBody))
 	if err != nil {
 		return nil, errEffortsUnavailable
 	}
@@ -307,8 +307,8 @@ func (p *OpenAIProvider) probeEffortValuesViaApplyTemplate(ctx context.Context, 
 	return nil, errEffortsUnavailable
 }
 
-// propsRequest performs one bounded HTTP call to a llama.cpp capability
-// endpoint (/props, /apply-template) with the endpoint's owning-profile API
+// propsRequest performs one bounded HTTP call to a runtime metadata
+// endpoint (/props, /api/ps, /apply-template) with the owning-profile API
 // key. The response body is capped at 1 MiB.
 func (p *OpenAIProvider) propsRequest(ctx context.Context, method, url, apiKey, body string) (int, []byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, propsProbeTimeout)
@@ -327,7 +327,7 @@ func (p *OpenAIProvider) propsRequest(ctx context.Context, method, url, apiKey, 
 	}
 	// Probes can target an OpenCode base URL (router hosts): tag it like the
 	// client pair does so the request carries the session header too.
-	if p.sessionHdr != nil {
+	if p.sessionHdr != nil && strings.EqualFold(req.URL.Hostname(), "opencode.ai") {
 		if uuid := p.sessionHdr.uuid(); uuid != "" {
 			req.Header.Set(SessionHeaderName, uuid)
 		}

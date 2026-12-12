@@ -193,6 +193,12 @@ type profileFetchResult struct {
 // carries every profile's own outcome (including failures) for the twin
 // routing rebuild (applyRouting).
 func (p *OpenAIProvider) fetchModelsWithProfiles(ctx context.Context, armBackoff bool) ([]catalogModel, []profileFetchResult, error) {
+	return p.fetchModelsForProfiles(ctx, armBackoff, p.resolvedProfiles())
+}
+
+// Context discovery can query just the active route without publishing a
+// partial catalog as the provider's full picker/routing cache.
+func (p *OpenAIProvider) fetchModelsForProfiles(ctx context.Context, armBackoff bool, profiles []*providerProfile) ([]catalogModel, []profileFetchResult, error) {
 	type result struct {
 		models  []openai.Model
 		routing map[string]*openai.Client
@@ -307,7 +313,6 @@ func (p *OpenAIProvider) fetchModelsWithProfiles(ctx context.Context, armBackoff
 		return result{models: models, routing: routing, wire: wire}
 	}
 
-	profiles := p.resolvedProfiles()
 	results := make([]result, len(profiles))
 	var wg sync.WaitGroup
 	for i, prof := range profiles {
@@ -417,87 +422,8 @@ func (p *OpenAIProvider) resolvedProfiles() []*providerProfile {
 }
 
 func (p *OpenAIProvider) ModelContextLimit(ctx context.Context) (int, error) {
-	// Resolution order: warm in-memory cache → models.dev (disk-cached, no
-	// network) → brief /v1/models probe → 0 (unknown). The catalog uses a
-	// short timeout so a hung remote host cannot stall restore or context
-	// refresh; local servers still win when they answer quickly with n_ctx
-	// etc. An unknown window is reported as 0, NOT as the 128k display
-	// fallback: the caller must be able to tell "the model's window is
-	// 128k" from "the window could not be resolved yet", so it can retry
-	// (the models.dev registry may still be warming) and display "unknown".
-	ctx, cancel := context.WithTimeout(ctx, modelsLimitLookupTimeout)
-	defer cancel()
-
-	// 1. Warm in-memory cache: parse provider JSON with no I/O.
-	p.modelsMu.RLock()
-	cached, cacheOK := p.cachedModelsLocked()
-	if cacheOK {
-		cached = append([]catalogModel(nil), cached...)
-	}
-	p.modelsMu.RUnlock()
-	if cacheOK {
-		if lim, ok := p.contextLimitFromModels(cached); ok {
-			return lim, nil
-		}
-	}
-
-	// 2. models.dev registry: disk-cached, resolves instantly with no network.
-	if limit, _, _, _ := p.lookupModelsDevInfo(p.CurrentModelRef()); limit > 0 {
-		return limit, nil
-	}
-
-	// 3. Brief /v1/models probe (fallback when models.dev has no entry).
-	//    Local LLMs typically answer in << 1s; a hung remote host is bounded
-	//    by the outer modelsLimitLookupTimeout context. The probe uses
-	//    listModelsProbe so a timeout from that brief budget never arms the
-	//    shared catalog backoff (which would degrade clientForModel routing
-	//    for a slow-but-alive remote catalog).
-	models, _ := p.listModelsProbe(ctx)
-	if lim, ok := p.contextLimitFromModels(models); ok {
-		return lim, nil
-	}
-	// 4. Unresolved — 0 means "unknown" (see the contract above); the
-	// caller applies the display/compaction fallback itself.
-	return 0, nil
-}
-
-// contextLimitFromModels applies sole-model auto-select and provider JSON
-// context fields. ok is false when no positive limit was found. Sole-model
-// auto-select only applies to the single default endpoint: with additional
-// registered profiles the aggregate list is a merge of several catalogs and
-// "sole model" is not meaningful.
-func (p *OpenAIProvider) contextLimitFromModels(models []catalogModel) (int, bool) {
-	if len(models) == 1 && !p.hasMultipleProfiles() {
-		sole := models[0].model
-		p.modelsMu.Lock()
-		if sole.ID != "" {
-			p.model = sole.ID
-			// Sole-model auto-select only runs with the single default
-			// profile, so the owner is the default profile ("" — the
-			// routing key and the wire ID must change together).
-			p.currentModelProfile = ""
-		}
-		p.modelsMu.Unlock()
-		if limit := parseContextLimitFromJSON(sole.RawJSON()); limit > 0 {
-			return limit, true
-		}
-	}
-	// Match the CURRENT routing key (owning profile + ID), not the bare ID:
-	// model IDs are not unique across registered providers, and the first
-	// catalog entry with a matching ID may belong to a different endpoint
-	// (e.g. a model an OpenCode catalog also lists) whose JSON reports a
-	// different n_ctx — the wrong context window for this session.
-	ref := p.CurrentModelRef().Normalized()
-	for _, cm := range models {
-		entry := ModelRef{Profile: cm.profile, ID: cm.model.ID}
-		if entry.Normalized() != ref {
-			continue
-		}
-		if limit := parseContextLimitFromJSON(cm.model.RawJSON()); limit > 0 {
-			return limit, true
-		}
-	}
-	return 0, false
+	limit, _, err := p.ContextWindow(ctx)
+	return limit, err
 }
 
 func (p *OpenAIProvider) ListModels(ctx context.Context) ([]ModelInfo, error) {

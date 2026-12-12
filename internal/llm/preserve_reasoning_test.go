@@ -278,12 +278,12 @@ func TestLlamaPropsURL(t *testing.T) {
 	cases := []struct {
 		base, model, want string
 	}{
-		{"http://127.0.0.1:8080/v1", "", "http://127.0.0.1:8080/props"},
-		{"http://127.0.0.1:8080/v1/", "", "http://127.0.0.1:8080/props"},
-		{"http://127.0.0.1:8080", "", "http://127.0.0.1:8080/props"},
+		{"http://127.0.0.1:8080/v1", "", "http://127.0.0.1:8080/props?autoload=false"},
+		{"http://127.0.0.1:8080/v1/", "", "http://127.0.0.1:8080/props?autoload=false"},
+		{"http://127.0.0.1:8080", "", "http://127.0.0.1:8080/props?autoload=false"},
 		{"", "", ""},
-		{"http://127.0.0.1:8080/v1", "qwen3.8", "http://127.0.0.1:8080/props?model=qwen3.8"},
-		{"http://127.0.0.1:8080/v1", "my model", "http://127.0.0.1:8080/props?model=my+model"},
+		{"http://127.0.0.1:8080/v1", "qwen3.8", "http://127.0.0.1:8080/props?model=qwen3.8&autoload=false"},
+		{"http://127.0.0.1:8080/v1", "my model", "http://127.0.0.1:8080/props?model=my+model&autoload=false"},
 	}
 	for _, tc := range cases {
 		if got := llamaPropsURL(tc.base, tc.model); got != tc.want {

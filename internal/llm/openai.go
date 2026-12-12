@@ -88,7 +88,12 @@ var profileCatalogTimeout = 3 * time.Second
 var propsHTTPClient = func() *http.Client {
 	t := http.DefaultTransport.(*http.Transport).Clone()
 	t.DisableKeepAlives = true
-	return &http.Client{Timeout: propsProbeTimeout, Transport: t}
+	return &http.Client{
+		Timeout:   propsProbeTimeout,
+		Transport: t,
+		// A redirect could drop the model selector or autoload=false.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 }()
 
 // isOpencodeURL reports whether baseURL points to an OpenCode endpoint that
@@ -376,10 +381,11 @@ func NewOpenAIProviderWithProfiles(profiles []ProviderProfile, model string, wor
 			name = "default"
 		}
 		built = append(built, buildProfileClients(providerProfile{
-			name:    name,
-			baseURL: strings.TrimSpace(pr.BaseURL),
-			apiKey:  pr.APIKey,
-			model:   pr.Model,
+			name:           name,
+			baseURL:        strings.TrimSpace(pr.BaseURL),
+			apiKey:         pr.APIKey,
+			model:          pr.Model,
+			modelOverrides: pr.ModelOverrides,
 		}, st))
 	}
 	return newOpenAIProvider(built, model, resolver, st)
@@ -825,32 +831,6 @@ func (p *OpenAIProvider) defaultBaseURL() string {
 	return p.profiles[0].baseURL
 }
 
-// apiKeyForBaseURL returns the API key of the registered profile whose base
-// URL matches baseURL, falling back to the default profile's key when the
-// endpoint is unknown (removed/renamed provider, or a direct-constructed
-// test provider with no profiles) or when baseURL is empty.
-//
-// The llama.cpp capability probes (/props, /apply-template) must authenticate
-// with the key of the endpoint they actually dial: with multiple registered
-// providers the probe target is the CURRENT model's owning endpoint, not the
-// default one. Live-correct after SetProfiles, like defaultBaseURL.
-func (p *OpenAIProvider) apiKeyForBaseURL(baseURL string) string {
-	baseURL = strings.TrimSpace(baseURL)
-	p.modelsMu.RLock()
-	defer p.modelsMu.RUnlock()
-	if baseURL != "" {
-		for _, prof := range p.profiles {
-			if prof.baseURL == baseURL {
-				return prof.apiKey
-			}
-		}
-	}
-	if len(p.profiles) == 0 {
-		return ""
-	}
-	return p.profiles[0].apiKey
-}
-
 // fallbackClient returns the client that serves models with no known
 // routing: the default profile's stream client. Nil for direct-constructed
 // providers with no profiles (test shape); such providers never serve
@@ -862,16 +842,6 @@ func (p *OpenAIProvider) fallbackClient() *openai.Client {
 		return nil
 	}
 	return p.profiles[0].stream
-}
-
-// hasMultipleProfiles reports whether more than one registered provider
-// endpoint is configured. Sole-model auto-select only applies to the single
-// default endpoint: with additional profiles the aggregate catalog is a
-// merge of several endpoints and "sole model" is not meaningful.
-func (p *OpenAIProvider) hasMultipleProfiles() bool {
-	p.modelsMu.RLock()
-	defer p.modelsMu.RUnlock()
-	return len(p.profiles) > 1
 }
 
 // hasOpenCodeProfile reports whether any registered profile is an OpenCode

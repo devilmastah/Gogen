@@ -207,12 +207,13 @@ func (p *OpenAIProvider) acceptedReasoningEfforts() []string {
 // without /props costs one bounded attempt per window instead of one full
 // handshake per agent-loop round (F1).
 func (p *OpenAIProvider) templateSupportsPreserveReasoning(ctx context.Context) bool {
-	baseURL := p.propsBaseURLForCurrentModel()
+	ref := p.CurrentModelRef()
+	baseURL, key := p.propsEndpointForRef(ref)
 	// Process-shared memo first (see PropsCapsCache): the capability belongs
 	// to the endpoint (+model), so a sibling session's probe answers for this
 	// one — no re-dial, no second fresh connection.
 	shared := p.propsCapsCache()
-	sharedKey := propsCapsKey(baseURL, p.currentModel())
+	sharedKey := propsCapsKey(baseURL, ref.ID)
 	if v, known := shared.Lookup(sharedKey); known {
 		return v
 	}
@@ -230,7 +231,7 @@ func (p *OpenAIProvider) templateSupportsPreserveReasoning(ctx context.Context) 
 	}
 	p.propsMu.Unlock()
 
-	supported, ok := p.probePreserveReasoning(ctx, baseURL, p.currentModel())
+	supported, ok := p.probePreserveReasoning(ctx, baseURL, ref.ID, key)
 	if !ok {
 		// Incomplete probe: don't pin the negative as a value, but remember
 		// the attempt so rounds within propsProbeRetryTTL skip re-probing —
@@ -280,13 +281,29 @@ func (p *OpenAIProvider) propsCapsCache() *PropsCapsCache {
 // the ID — model IDs are not unique across registered providers, so callers
 // that know the owner pass the full ref.
 func (p *OpenAIProvider) propsBaseURLForRef(ref ModelRef) string {
-	p.modelsMu.RLock()
-	baseURL := p.ownedBaseURLLocked(ref)
-	p.modelsMu.RUnlock()
-	if baseURL != "" {
-		return baseURL
+	baseURL, _ := p.propsEndpointForRef(ref)
+	return baseURL
+}
+
+// Resolve the URL and key together. A URL alone cannot distinguish two
+// profiles sharing a host, and a per-model pin still uses the profile key.
+func (p *OpenAIProvider) propsEndpointForRef(ref ModelRef) (baseURL, key string) {
+	if ref.Profile == "" {
+		ref = p.refForModelID(ref.ID)
 	}
-	return p.defaultBaseURL()
+	p.modelsMu.RLock()
+	defer p.modelsMu.RUnlock()
+	prof := p.profileByNameLocked(ref.Profile)
+	if prof == nil && len(p.profiles) > 0 {
+		prof = p.profiles[0]
+	}
+	if prof == nil {
+		return "", ""
+	}
+	if override := strings.TrimSpace(prof.modelOverrides[ref.ID].BaseURL); override != "" {
+		return override, prof.apiKey
+	}
+	return prof.baseURL, prof.apiKey
 }
 
 // propsBaseURLForCurrentModel returns the base URL of the endpoint that
@@ -317,12 +334,12 @@ func (p *OpenAIProvider) invalidatePropsCaps() {
 // body) means the probe did not complete — the caller must not cache the
 // negative result. A 200 response lacking the caps key is a completed probe
 // reporting "unsupported" (ok=true, supported=false).
-func (p *OpenAIProvider) probePreserveReasoning(ctx context.Context, baseURL, modelID string) (supported, ok bool) {
+func (p *OpenAIProvider) probePreserveReasoning(ctx context.Context, baseURL, modelID, key string) (supported, ok bool) {
 	propsURL := llamaPropsURL(baseURL, modelID)
 	if propsURL == "" {
 		return false, false
 	}
-	status, body, err := p.propsRequest(ctx, http.MethodGet, propsURL, p.apiKeyForBaseURL(baseURL), "")
+	status, body, err := p.propsRequest(ctx, http.MethodGet, propsURL, key, "")
 	if err != nil || status != http.StatusOK {
 		return false, false
 	}
@@ -342,14 +359,15 @@ func parsePreserveReasoningCap(body []byte) (supported, ok bool) {
 // llamaPropsURL maps an OpenAI-compatible base URL (.../v1) to llama.cpp GET
 // /props. A non-empty modelID selects the model on router-style hosts
 // (llama.cpp router mode, llama-route); single-model servers ignore the
-// parameter.
+// parameter. All discovery, including template probes, must be read-only:
+// asking about a cold model must not load it or evict another model.
 func llamaPropsURL(baseURL, modelID string) string {
 	base := llamaEndpointBase(baseURL)
 	if base == "" {
 		return ""
 	}
 	if modelID != "" {
-		return base + "/props?model=" + url.QueryEscape(modelID)
+		return base + "/props?model=" + url.QueryEscape(modelID) + "&autoload=false"
 	}
-	return base + "/props"
+	return base + "/props?autoload=false"
 }
