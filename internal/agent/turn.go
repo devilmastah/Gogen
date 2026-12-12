@@ -518,6 +518,9 @@ func (a *Agent) StreamProcessInputWithImages(ctx context.Context, input string, 
 	// Per-turn context-window refusal recovery budget (Phase 3): at most
 	// one forced-compaction + retry per turn.
 	a.overflowRetries.Store(0)
+	// Per-turn budget for a provider image refusal: at most one drop-the-
+	// attachments + retry per turn (handleImageRejectionError).
+	a.imageRejectRetries.Store(0)
 	// Ghost-round recovery budget: at most one automatic retry of a round
 	// the model ended without usable output. The counter tracks
 	// CONSECUTIVE ghosts and resets after any successful round (see the
@@ -545,6 +548,15 @@ func (a *Agent) StreamProcessInputWithImages(ctx context.Context, input string, 
 			// Non-overflow errors, a cancelled context, and an exhausted
 			// recovery budget all fall through to the original error path.
 			if retry, terminal := a.handleOverflowError(ctx, h, err); retry {
+				continue
+			} else if terminal != nil {
+				return "", terminal
+			}
+			// A provider that refuses an attached image would refuse every
+			// later round identically, because the attachment stays in the
+			// transcript and is re-uploaded each time. Drop the images and
+			// retry the round instead of leaving the session dead.
+			if retry, terminal := a.handleImageRejectionError(ctx, err); retry {
 				continue
 			} else if terminal != nil {
 				return "", terminal
@@ -849,6 +861,13 @@ type turnCounters struct {
 	// same turn (or a failed forced compaction) returns the actionable
 	// terminal error instead of retrying again.
 	overflowRetries atomic.Int32
+
+	// imageRejectRetries counts the provider image refusals already recovered
+	// in the current turn (handleImageRejectionError). Reset at the start of
+	// every turn; capped at 1 — a second refusal after the attachments were
+	// dropped means dropping them did not address the cause, and the turn
+	// reports an actionable error instead of retrying forever.
+	imageRejectRetries atomic.Int32
 
 	// ghostRetries counts CONSECUTIVE truncated-turn (ghost) rounds — a
 	// stream that ends with reasoning but no content, refusal, or tool

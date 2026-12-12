@@ -1,9 +1,11 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"fmt"
+	"image"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -26,16 +28,14 @@ const readImageMaxBytes = 3_500_000
 // session from filling its window with screenshots.
 const maxSessionImages = 8
 
-// imageExtMIMEs maps file extensions to MIME types for files whose content
-// sniffing is inconclusive (http.DetectContentType returns
-// application/octet-stream for a few small or unusual encodings).
-var imageExtMIMEs = map[string]string{
-	".png":  "image/png",
-	".jpg":  "image/jpeg",
-	".jpeg": "image/jpeg",
-	".gif":  "image/gif",
-	".webp": "image/webp",
-	".bmp":  "image/bmp",
+// imageFormatMIMEs maps the format names the stdlib image package reports to
+// the MIME type attached to the data URL. Only formats with a registered
+// decoder appear here (see the image_scale.go imports); webp and bmp have no
+// stdlib decoder and are recognized by magic bytes alone.
+var imageFormatMIMEs = map[string]string{
+	"png":  "image/png",
+	"jpeg": "image/jpeg",
+	"gif":  "image/gif",
 }
 
 // handleReadImage validates an image file and attaches it to the session as
@@ -75,8 +75,8 @@ func handleReadImage(ctx context.Context, a *Agent, args map[string]any) (string
 	}
 	mime := sniffImageMIME(data, secure)
 	if mime == "" {
-		return "", fmt.Errorf("%s is not a supported image (detected %q); read_image supports png, jpeg, gif, and webp",
-			path, http.DetectContentType(headBytes(data)))
+		return "", fmt.Errorf("%s is not a supported image (content detected as %q, extension %q); read_image accepts png, jpeg, gif, webp, and bmp, and the bytes must actually decode — a mislabelled or corrupt file has to be re-saved or converted first",
+			path, http.DetectContentType(headBytes(data)), filepath.Ext(path))
 	}
 	if mime == "image/svg+xml" {
 		return "", fmt.Errorf("SVG files are XML text, not raster images; use read_file to view the source instead")
@@ -137,6 +137,91 @@ func countImages(msgs []llm.Message) int32 {
 	return n
 }
 
+// imageRejectionNote replaces an attachment the provider refused. It stays in
+// the transcript so the model knows a picture existed and that re-reading it
+// would fail again, and so the user can see what was lost.
+const imageRejectionNote = "[image dropped: the provider rejected it as unusable]"
+
+// dropRejectedImages removes every image attachment from the transcript,
+// leaves an inline note where each one was, and releases its slot in the
+// per-session image budget. Returns the number of attachments dropped.
+//
+// This is the recovery for a provider that refuses an image (see
+// llm.IsImageRejectionError). It has to mutate the transcript and not just the
+// in-flight request: chat completions is stateless, so the attachment would
+// otherwise be re-uploaded on every subsequent round and every turn of the
+// session would fail with the same 4xx.
+func (a *Agent) dropRejectedImages() int {
+	// statsMu guards Messages mutation and the token counts derived from it
+	// (the same discipline as capToolResultsForCompact).
+	a.statsMu.Lock()
+	defer a.statsMu.Unlock()
+	dropped := 0
+	for i := range a.Messages {
+		if len(a.Messages[i].Images) == 0 {
+			continue
+		}
+		dropped += len(a.Messages[i].Images)
+		a.Messages[i].Images = nil
+		if a.Messages[i].Content == "" {
+			a.Messages[i].Content = imageRejectionNote
+		} else {
+			a.Messages[i].Content += " " + imageRejectionNote
+		}
+	}
+	if dropped > 0 {
+		// Counts are keyed by content fingerprint, so the rewrite makes the
+		// cache stale; it is rebuilt on the next ContextStats.
+		a.tokenCounts = nil
+		// Attachments that no longer exist must not keep counting against
+		// the budget, or a long session that hit one bad image could never
+		// attach another.
+		a.sessionImages.Store(countImages(a.Messages))
+	}
+	return dropped
+}
+
+// handleImageRejectionError recovers a turn the provider refused because an
+// attached image is unusable, by dropping every attachment and letting the
+// loop retry the round once. Returns (true, nil) when the caller should
+// continue the loop.
+//
+// Returns (false, nil) when the error is not an image refusal or when there is
+// no attachment left to drop: the caller then surfaces the original error
+// untouched (dropping images cannot fix a refusal that is about something
+// else, and claiming a retry would only burn a round trip).
+//
+// Returns (false, ctx.Err()) on cancellation — the user cancelled, and that is
+// what the loop reports.
+//
+// Returns (false, terminal) when the budget is spent: a second refusal after
+// the attachments were already removed means the request is being rejected for
+// a reason the purge did not address, so the session gets an actionable error
+// instead of an infinite retry.
+func (a *Agent) handleImageRejectionError(ctx context.Context, err error) (retry bool, terminal error) {
+	if !llm.IsImageRejectionError(err) {
+		return false, nil
+	}
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	if a.imageRejectRetries.Load() >= 1 {
+		return false, fmt.Errorf("the provider refused this session's images again after they were dropped; "+
+			"start a fresh session and attach fewer pictures (%w)", err)
+	}
+	if dropped := a.dropRejectedImages(); dropped == 0 {
+		// Nothing to purge: the refusal names an image but the request
+		// carries none (an image nested inside a tool result, say). Retrying
+		// would send the same request again.
+		return false, nil
+	}
+	a.imageRejectRetries.Add(1)
+	// Persist the purge: a restore must not resurrect the attachment and
+	// brick the session again.
+	a.FlushSession()
+	return true, nil
+}
+
 // reserveImageSlot claims one slot of the per-session image budget
 // (maxSessionImages). read_image handlers can run concurrently in parallel
 // read-only batches, so the counter is atomic and the claim is a CAS loop.
@@ -161,32 +246,53 @@ func headBytes(data []byte) []byte {
 	return data
 }
 
-// sniffImageMIME determines the MIME type of an image file: content sniffing
-// first, extension fallback when sniffing is inconclusive. Returns "" for
-// non-image content. SVG is special-cased: http.DetectContentType does not
-// reliably identify it by magic bytes (it may report text/xml or
-// text/plain), so the .svg extension is the signal that turns those into
-// image/svg+xml — which the handler then rejects with a read_file hint.
+// sniffImageMIME determines the MIME type of an image file from its CONTENT.
+// Returns "" for anything that is not a supported raster image.
+//
+// A decoder is the authority, because http.DetectContentType matches magic
+// bytes only: a PNG signature followed by arbitrary bytes still sniffs as
+// image/png. Trusting the file extension whenever sniffing was inconclusive
+// made that worse — a headerless raw RGB dump named ".png" was attached as a
+// PNG, the provider refused the entire request, and because the attachment
+// stays in the transcript every later round re-uploaded it and failed the same
+// way, leaving the session unusable. Bytes therefore become an attachment only
+// once a header parser accepts them.
+//
+// SVG is the one extension-shaped case left: http.DetectContentType has no
+// reliable SVG magic (it reports text/xml or text/plain), so the .svg
+// extension turns a text-family detection into image/svg+xml — which the
+// handler then rejects with a read_file hint.
 func sniffImageMIME(data []byte, securePath string) string {
-	mime := http.DetectContentType(headBytes(data))
-	if strings.HasPrefix(mime, "image/") {
+	if mime, ok := decodeImageMIME(data); ok {
 		return mime
 	}
-	ext := strings.ToLower(filepath.Ext(securePath))
-	if mime == "application/octet-stream" {
-		if m, ok := imageExtMIMEs[ext]; ok {
-			return m
-		}
+	sniffed := http.DetectContentType(headBytes(data))
+	switch sniffed {
+	case "image/webp", "image/bmp":
+		// Valid magic for a format no stdlib decoder covers: sniffing is as
+		// far as this check can go.
+		return sniffed
+	case "image/png", "image/jpeg", "image/gif":
+		// Signature matched but the header did not parse: corrupt,
+		// truncated, or not really an image.
+		return ""
 	}
-	// DetectContentType may report SVG-ish XML/plain content as
-	// "text/plain; charset=utf-8" or "text/xml; charset=utf-8" (it has no
-	// reliable SVG magic), so the .svg extension is the signal that turns
-	// text-family detections into image/svg+xml — which the handler then
-	// rejects with a read_file hint.
-	if ext == ".svg" && strings.HasPrefix(mime, "text/") {
+	if strings.ToLower(filepath.Ext(securePath)) == ".svg" && strings.HasPrefix(sniffed, "text/") {
 		return "image/svg+xml"
 	}
 	return ""
+}
+
+// decodeImageMIME reports the MIME type of data when its image header parses
+// with a registered stdlib decoder. DecodeConfig reads only the header, so
+// this stays cheap for files up to readImageMaxBytes.
+func decodeImageMIME(data []byte) (string, bool) {
+	_, format, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return "", false
+	}
+	mime, ok := imageFormatMIMEs[format]
+	return mime, ok
 }
 
 // validateImageFile checks that path resolves inside the workspace boundary

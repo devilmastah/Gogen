@@ -1,8 +1,11 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
+	"image"
+	"image/jpeg"
 	"os"
 	"path/filepath"
 	"strings"
@@ -250,23 +253,75 @@ func TestReadImageDetailForwarding(t *testing.T) {
 	}
 }
 
-// TestReadImageExtensionFallback verifies a file whose content is not
-// sniffable (DetectContentType returns application/octet-stream) is accepted
-// when its extension names a known image type.
-func TestReadImageExtensionFallback(t *testing.T) {
+// TestReadImageRejectsMisnamedBinary pins the extension trap shut: a binary
+// file that sniffing cannot identify (http.DetectContentType reports
+// application/octet-stream) must NOT be attached just because its name ends in
+// .png. Attaching unverified bytes is how a headerless raw RGB dump reached the
+// provider as an image: it refused the whole request, and the attachment stayed
+// in the transcript, so every later round re-uploaded it and failed too.
+func TestReadImageRejectsMisnamedBinary(t *testing.T) {
 	dir := t.TempDir()
 	exec := NewExecutor(dir)
 	a := NewAgent(nil, exec, nil)
 	// A NUL byte forces DetectContentType to application/octet-stream.
 	writeTestImage(t, filepath.Join(dir, "blob.png"), []byte{0x00, 0x01, 0x02, 0x03})
 
-	tc := llm.ToolCall{ID: "tc1", Name: "read_image", Args: map[string]any{"path": "blob.png"}}
-	a.appendMessage(llm.Message{Role: "assistant", Content: "", ToolCalls: []llm.ToolCall{tc}})
-	if outcome, _ := a.runToolRound(context.Background(), &llm.StreamHandlers{}, []llm.ToolCall{tc}); outcome != toolRoundContinue {
-		t.Fatal("tool round reported cancellation")
+	_, err := a.executeTool(context.Background(), llm.ToolCall{Name: "read_image", Args: map[string]any{"path": "blob.png"}})
+	if err == nil || !strings.Contains(err.Error(), "not a supported image") {
+		t.Fatalf("expected misnamed-binary rejection, got %v", err)
 	}
-	if got := a.Messages[2].Images[0].DataURL; !strings.HasPrefix(got, "data:image/png;base64,") {
-		t.Fatalf("data URL = %q, want image/png via extension fallback", got)
+
+	// The same real payload the trap was hit by: 640x480 RGB, no header,
+	// named .png. Nothing may be attached to the session.
+	raw := make([]byte, 640*480*3)
+	for i := range raw {
+		raw[i] = byte(i % 251)
+	}
+	writeTestImage(t, filepath.Join(dir, "frame.png"), raw)
+	if _, err := a.executeTool(context.Background(), llm.ToolCall{Name: "read_image", Args: map[string]any{"path": "frame.png"}}); err == nil {
+		t.Fatal("expected the headerless RGB dump to be rejected")
+	}
+	if got := countImages(a.Messages); got != 0 {
+		t.Fatalf("images attached = %d, want 0", got)
+	}
+}
+
+// TestReadImageRejectsCorruptHeader covers the gap pure magic-byte sniffing
+// leaves: the PNG signature is intact, so DetectContentType reports image/png,
+// but the bytes after it are garbage and no provider would accept them.
+func TestReadImageRejectsCorruptHeader(t *testing.T) {
+	dir := t.TempDir()
+	exec := NewExecutor(dir)
+	a := NewAgent(nil, exec, nil)
+	corrupt := append([]byte("\x89PNG\r\n\x1a\n"), bytes.Repeat([]byte{0xff}, 512)...)
+	writeTestImage(t, filepath.Join(dir, "torn.png"), corrupt)
+
+	_, err := a.executeTool(context.Background(), llm.ToolCall{Name: "read_image", Args: map[string]any{"path": "torn.png"}})
+	if err == nil || !strings.Contains(err.Error(), "not a supported image") {
+		t.Fatalf("expected corrupt-header rejection, got %v", err)
+	}
+}
+
+// TestReadImageMIMEComesFromContent pins that the decoder, not the file name,
+// decides the MIME type: a JPEG named .png is attached as image/jpeg, which is
+// the type a provider can actually decode.
+func TestReadImageMIMEComesFromContent(t *testing.T) {
+	dir := t.TempDir()
+	exec := NewExecutor(dir)
+	a := NewAgent(nil, exec, nil)
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 4, 4)), nil); err != nil {
+		t.Fatal(err)
+	}
+	writeTestImage(t, filepath.Join(dir, "actually-jpeg.png"), buf.Bytes())
+
+	sink := &imageSink{}
+	if _, err := a.executeTool(ContextWithImageSink(context.Background(), sink), llm.ToolCall{Name: "read_image", Args: map[string]any{"path": "actually-jpeg.png"}}); err != nil {
+		t.Fatalf("read_image: %v", err)
+	}
+	items := sink.drain()
+	if len(items) != 1 || !strings.HasPrefix(items[0].img.DataURL, "data:image/jpeg;base64,") {
+		t.Fatalf("attached = %+v, want a single image/jpeg data URL", items)
 	}
 }
 
