@@ -36,6 +36,48 @@ func TestWindowsShellGatePreference(t *testing.T) {
 	}
 }
 
+func TestWindowsCommandGuidance(t *testing.T) {
+	ConfigureSystemPrompt("")
+	t.Cleanup(resetPromptConfigForTest)
+	for native, want := range map[bool]string{false: "embedded POSIX-style shell", true: "sh -c from PATH"} {
+		hint := windowsCommandEnvironment(native)
+		if !strings.Contains(hint, want) || !strings.Contains(hint, "OS: Windows") || !strings.Contains(hint, "cmd.exe") {
+			t.Errorf("native=%t: %q", native, hint)
+		}
+	}
+	if got := SystemPrompt("test"); strings.Count(got, commandEnvironment) != 1 || commandEnvironment == "" {
+		t.Fatalf("missing or duplicated shell guidance: %s", got)
+	}
+	if !strings.Contains(executeCommandDescription, "Windows") || strings.Contains(executeCommandDescription, "through bash") {
+		t.Fatal(executeCommandDescription)
+	}
+	terminal := mustJSON(t, terminalToolDef())
+	if !strings.Contains(terminal, "cmd.exe") || strings.Contains(terminal, "bash_persistent") || strings.Contains(terminal, "/bin/sh") {
+		t.Fatal(terminal)
+	}
+}
+
+func TestWindowsExplicitShells(t *testing.T) {
+	forceInterpreter(t)
+	e := NewExecutor(t.TempDir())
+	for _, shell := range []string{"powershell.exe", "pwsh.exe", "cmd.exe"} {
+		t.Run(shell, func(t *testing.T) {
+			if _, err := exec.LookPath(shell); err != nil {
+				t.Skipf("%s not on PATH", shell)
+			}
+			cmd := shell + ` -NoProfile -NonInteractive -Command 'Write-Output "windows-ok"'`
+			if shell == "cmd.exe" {
+				cmd = `cmd.exe /d /c echo windows-ok`
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if out, err := e.ExecuteCommand(ctx, cmd); err != nil || strings.TrimSpace(out) != "windows-ok" {
+				t.Fatalf("output %q, err %v", out, err)
+			}
+		})
+	}
+}
+
 // TestWindowsShellNativePath verifies the native sh path is used when one is
 // on PATH (skipped on a stock Windows box without git-bash/msys).
 func TestWindowsShellNativePath(t *testing.T) {
@@ -113,9 +155,32 @@ func TestWindowsShellWideExitCode(t *testing.T) {
 func TestWindowsShellCommandNotFound(t *testing.T) {
 	forceInterpreter(t)
 	exec := NewExecutor(t.TempDir())
-	_, err := exec.ExecuteCommand(context.Background(), "definitely-not-a-real-command-xyz")
+	out, err := exec.ExecuteCommand(context.Background(), "definitely-not-a-real-command-xyz")
 	if err == nil || !strings.Contains(err.Error(), "exit status 127") {
 		t.Fatalf("err = %v, want exit status 127", err)
+	}
+	if !strings.Contains(out, "Windows") || !strings.Contains(out, "PATH") {
+		t.Fatalf("missing command gave no platform guidance: %s", out)
+	}
+}
+
+func TestWindowsEmbeddedSleep(t *testing.T) {
+	forceInterpreter(t)
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	e := NewExecutor(dir)
+	out, err := e.ExecuteCommand(context.Background(), "sleep 0.01 && echo awake")
+	if err != nil || strings.TrimSpace(out) != "awake" {
+		t.Fatalf("fractional sleep: output %q, err %v", out, err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	out, err = e.ExecuteCommand(ctx, "sleep 30; echo unexpected")
+	if err == nil || !strings.Contains(err.Error(), "timed out") || out != "" {
+		t.Fatalf("cancelled sleep: output %q, err %v", out, err)
+	}
+	if _, err := e.ExecuteCommand(context.Background(), "sleep -1"); err == nil {
+		t.Fatal("negative duration accepted")
 	}
 }
 

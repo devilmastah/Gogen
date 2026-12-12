@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"sync"
 	"time"
 
@@ -121,10 +122,10 @@ func (a *Agent) featureTools() []featureTool {
 		// shell. Both are act-mode only (they run commands / mutate session
 		// state), so neither sets PlanAllowed. Ordered so the model-facing
 		// definition list is deterministic.
-		out = append(out,
-			featureTool{Name: "terminal", Definition: terminalTool, Handler: handleTerminal},
-			featureTool{Name: "bash_persistent", Definition: bashPersistentTool, Handler: handleBashPersistent},
-		)
+		out = append(out, featureTool{Name: "terminal", Definition: terminalTool, Handler: handleTerminal})
+		if runtime.GOOS != "windows" {
+			out = append(out, featureTool{Name: "bash_persistent", Definition: bashPersistentTool, Handler: handleBashPersistent})
+		}
 	}
 	if a.CodeIndexEnabled() && codeIndexProviderSet(a.codeIndexCfg()) {
 		// Plan mode may search. The only writes are under .gogen/index.

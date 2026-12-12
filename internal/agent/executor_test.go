@@ -116,7 +116,12 @@ func TestExecuteCommandUsesWorkingDir(t *testing.T) {
 	}
 	exec := NewExecutor(dir)
 
-	out, err := exec.ExecuteCommand(context.Background(), "cat marker.txt")
+	// Stock Windows has no cat; cmd.exe does. Unix keeps the POSIX form.
+	cmd := "cat marker.txt"
+	if runtime.GOOS == "windows" {
+		cmd = `cmd.exe /d /c type marker.txt`
+	}
+	out, err := exec.ExecuteCommand(context.Background(), cmd)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -222,8 +227,10 @@ func TestExecuteCommandOutputBounded(t *testing.T) {
 		mu.Unlock()
 	}
 
-	// Deterministic 100-byte payload: 10 x 10 chars.
-	cmd := "seq 1 10 | awk '{printf \"0123456789\"}'"
+	// Deterministic 100-byte payload. A literal printf avoids seq/awk, which
+	// are absent on stock Windows (embedded shell and cmd alike).
+	payload := strings.Repeat("0123456789", 10)
+	cmd := "printf '%s' '" + payload + "'"
 	out, err := exec.ExecuteCommand(
 		ContextWithToolOutput(context.Background(), sink),
 		cmd,

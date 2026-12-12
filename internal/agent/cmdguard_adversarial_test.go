@@ -1,6 +1,9 @@
 package agent
 
-import "testing"
+import (
+	"runtime"
+	"testing"
+)
 
 func TestCommandGuardAdversarialBlocklist(t *testing.T) {
 	g := NewCommandGuard("blocklist", nil)
@@ -55,8 +58,13 @@ func TestCommandGuardAdversarialStillAllowsDevCommands(t *testing.T) {
 		"npm test",
 		"make build",
 		"python script.py",
-		"rm build/tmp.o",
-		"rm -f ./out",
+	}
+	// On Windows rm is also a PowerShell deletion alias, including for
+	// single files. Pin both policies for the same inputs.
+	for _, cmd := range []string{"rm build/tmp.o", "rm -f ./out"} {
+		if blocked := g.Check(cmd) != nil; blocked != (runtime.GOOS == "windows") {
+			t.Errorf("unexpected rm policy for %q: blocked=%t", cmd, blocked)
+		}
 	}
 	for _, cmd := range cases {
 		if err := g.Check(cmd); err != nil {

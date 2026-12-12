@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"runtime"
 	"testing"
 
 	"gogen/internal/config"
@@ -214,8 +215,8 @@ func TestSharedFlagStoreGatesOptionalTools(t *testing.T) {
 		t.Fatal("terminal tools must be off by default")
 	}
 	shared.SetTerminalEnabled(true)
-	if !has("terminal") || !has("bash_persistent") {
-		t.Fatal("a shared-store terminal toggle must reach the agent's tool set")
+	if !has("terminal") || has("bash_persistent") != (runtime.GOOS != "windows") {
+		t.Fatal("the terminal toggle must expose only supported shells")
 	}
 	shared.SetTerminalEnabled(false)
 	if has("terminal") {

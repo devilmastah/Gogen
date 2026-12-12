@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -386,9 +387,9 @@ func handleTerminalSend(ctx context.Context, a *Agent, args map[string]any) (str
 	// Submitted input is a shell command line, so it goes through the same
 	// guard bash_persistent applies — otherwise a command the guard blocks
 	// (and execute_command therefore refuses) could simply be typed into the
-	// terminal instead. Raw keystrokes (submit=false, e.g. a REPL or editor)
-	// are not command lines and are left alone.
-	if submit {
+	// terminal instead. Unix PTYs also accept raw keystrokes. On Windows
+	// stdin is a pipe, so check nonblank input even without an appended Enter.
+	if submit || (runtime.GOOS == "windows" && strings.TrimSpace(text) != "") {
 		if a.Executor == nil {
 			return "", fmt.Errorf("no executor configured")
 		}
@@ -547,7 +548,15 @@ func handleTerminal(ctx context.Context, a *Agent, args map[string]any) (string,
 }
 
 func terminalToolDef() llm.Tool {
-	return toolDef("terminal", "Drive a persistent, session-scoped terminal (PTY) for interactive commands or multi-step shell work. action=open starts a session and returns its id; send writes input and waits a short quiet window for output to settle (use read to fetch output that lands later, or set run_in_background=true for a job id); read returns output since the previous send/read; signal sends a POSIX signal (e.g. SIGINT to interrupt); list lists sessions; close kills the session's process group. Prefer execute_command for one-shot commands and bash_persistent for multi-step shell state.",
+	description := "Drive a persistent, session-scoped terminal (PTY) for interactive commands or multi-step shell work. action=open starts a session and returns its id; send writes input and waits a short quiet window for output to settle (use read to fetch output that lands later, or set run_in_background=true for a job id); read returns output since the previous send/read; signal sends a POSIX signal (e.g. SIGINT to interrupt); list lists sessions; close kills the session's process group. Prefer execute_command for one-shot commands and bash_persistent for multi-step shell state."
+	shell := "Shell/executable to run (action=open; default $SHELL, then /bin/sh)"
+	signals := []string{"SIGINT", "SIGTERM", "SIGKILL", "SIGTSTP", "SIGHUP"}
+	if runtime.GOOS == "windows" {
+		description = "Drive a persistent Windows process over stdin/stdout pipes, not a PTY. Open returns a session id and shell name. Send complete lines in that shell's syntax; read collects later output. SIGINT may terminate the process. Prefer execute_command for one-shot commands."
+		shell = "Executable for open (default COMSPEC, normally cmd.exe). Choose powershell.exe or pwsh.exe explicitly if installed for PowerShell syntax."
+		signals = []string{"SIGINT", "SIGTERM", "SIGKILL", "SIGHUP"}
+	}
+	return toolDef("terminal", description,
 		toolSchema(map[string]any{
 			"action":            toolPropEnum("string", []string{"open", "send", "read", "signal", "list", "close"}, "Operation to perform"),
 			"session_id":        toolProp("string", "Terminal session id (from action=open; required for send/read/signal/close)"),
@@ -555,9 +564,9 @@ func terminalToolDef() llm.Tool {
 			"submit":            toolProp("boolean", "Append Enter after the text (action=send; default true)"),
 			"run_in_background": toolProp("boolean", "Return a job id immediately instead of waiting (action=send; default false)"),
 			"timeout_ms":        toolProp("integer", "Max wait for output to settle (action=send; default 10000, max 120000)"),
-			"signal":            toolPropEnum("string", []string{"SIGINT", "SIGTERM", "SIGKILL", "SIGTSTP", "SIGHUP"}, "Signal to deliver (action=signal)"),
+			"signal":            toolPropEnum("string", signals, "Signal to deliver (action=signal)"),
 			"name":              toolProp("string", "Optional display name (action=open)"),
 			"dir":               toolProp("string", "Initial working directory (action=open; default session working dir)"),
-			"shell":             toolProp("string", "Shell/executable to run (action=open; default $SHELL, then /bin/sh)"),
+			"shell":             toolProp("string", shell),
 		}, "action"))
 }

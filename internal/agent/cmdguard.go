@@ -3,6 +3,7 @@ package agent
 import (
 	"fmt"
 	"regexp"
+	"runtime"
 	"strings"
 )
 
@@ -11,7 +12,7 @@ import (
 // the executor can escalate a blocklist hit to an interactive user approval
 // while leaving allowlist violations as hard blocks.
 type CommandBlockedError struct {
-	Pattern string // the regexp that matched
+	Pattern string // matched policy name or regexp, shown to the approver
 }
 
 func (e *CommandBlockedError) Error() string {
@@ -80,6 +81,17 @@ func (g *CommandGuard) Check(command string) error {
 	command = strings.TrimSpace(command)
 	if command == "" {
 		return fmt.Errorf("empty command")
+	}
+
+	if runtime.GOOS == "windows" {
+		if reason := windowsCommandRisk(command); reason != "" {
+			// An allowed program prefix (notably git, powershell or cmd)
+			// must not silently authorize a destructive subcommand.
+			if g.Mode == "allowlist" {
+				return fmt.Errorf("command blocked by allowlist safety check: %s", reason)
+			}
+			return &CommandBlockedError{Pattern: reason}
+		}
 	}
 
 	switch g.Mode {

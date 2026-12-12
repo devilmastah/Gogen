@@ -57,7 +57,11 @@ func DefaultSystemPromptTemplate() string {
 // rules, and the plan-mode suffix are appended per agent by
 // buildSystemView / systemPromptPrefix.
 func SystemPrompt(workingDir string) string {
-	tmpl := ResolvePromptTemplate(configuredSystemPrompt(), DefaultSystemPromptTemplate())
+	def := DefaultSystemPromptTemplate()
+	tmpl := ResolvePromptTemplate(configuredSystemPrompt(), def)
+	if tmpl == def && commandEnvironment != "" {
+		tmpl += "\n\n" + commandEnvironment
+	}
 	return strings.ReplaceAll(tmpl, "{working_dir}", workingDir)
 }
 

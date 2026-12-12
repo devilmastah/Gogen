@@ -108,7 +108,10 @@ func TestServerProbeHandshakeFailure(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	defer cancel()
 
-	_, err := TestServer(ctx, config.MCPServerConfig{Name: "echo", Command: "echo"})
+	// Without helper mode the child exits normally without speaking MCP.
+	// This works even where echo is a shell builtin, not an executable.
+	t.Setenv("GOGEN_MCP_TEST_HELPER", "")
+	_, err := TestServer(ctx, helperCommand())
 	if err == nil || !strings.Contains(err.Error(), "initialize failed") {
 		t.Fatalf("err = %v, want initialize failure", err)
 	}

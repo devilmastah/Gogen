@@ -8,6 +8,12 @@ import (
 )
 
 func TestExitCode(t *testing.T) {
+	runExit := func(code string) error {
+		if runtime.GOOS == "windows" {
+			return exec.Command("cmd.exe", "/d", "/c", "exit", code).Run()
+		}
+		return exec.Command("sh", "-c", "exit "+code).Run()
+	}
 	for _, tc := range []struct {
 		name string
 		err  error
@@ -15,8 +21,8 @@ func TestExitCode(t *testing.T) {
 	}{
 		{"success", nil, 0},
 		{"plain error", errors.New("boom"), UnknownExit},
-		{"exit 3", exec.Command("sh", "-c", "exit 3").Run(), 3},
-		{"wrapped exit 7", wrap(exec.Command("sh", "-c", "exit 7").Run()), 7},
+		{"exit 3", runExit("3"), 3},
+		{"wrapped exit 7", wrap(runExit("7")), 7},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := ExitCode(tc.err); got != tc.want {

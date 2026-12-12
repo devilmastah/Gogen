@@ -14,6 +14,13 @@ import (
 	"time"
 )
 
+const commandEnvironment = ""
+const executeCommandDescription = "Run a shell command through bash (POSIX sh when bash is not installed); destructive patterns blocked."
+
+// interpreterExitCode is the Windows embedded-shell hook. Unix commands are
+// real processes, so procutil.ExitCode already reads *exec.ExitError.
+func interpreterExitCode(error) (int, bool) { return 0, false }
+
 // configureCancelableCmd makes context cancel terminate the whole process
 // group. Plain CommandContext only kills the direct child (usually sh), so
 // pipelines and `echo; sleep` leave grandchildren holding stdout/stderr and

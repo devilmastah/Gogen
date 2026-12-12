@@ -505,7 +505,17 @@ func jobState(job *BackgroundJob) (state string, exitCode int) {
 	job.mu.Lock()
 	err := job.exitErr
 	job.mu.Unlock()
-	return "FINISHED", procutil.ExitCode(err)
+	return "FINISHED", commandExitCode(err)
+}
+
+// commandExitCode maps a finished command's error to a shell-style exit
+// code. The Windows embedded interpreter returns mvdan ExitStatus values
+// that procutil.ExitCode does not unwrap; interpreterExitCode handles those.
+func commandExitCode(err error) int {
+	if code, ok := interpreterExitCode(err); ok {
+		return code
+	}
+	return procutil.ExitCode(err)
 }
 
 // backgroundJobState renders a shell job's one-word state for the list view:
@@ -668,7 +678,7 @@ const maxJobNoticeCommandLen = 120
 // command, and exit code (-1 for unusual failures such as I/O errors).
 // Called from the job's wait goroutine after exitErr is final.
 func jobExitSummary(job *BackgroundJob) string {
-	code := procutil.ExitCode(job.exitErr)
+	code := commandExitCode(job.exitErr)
 	// Truncate makes a rune-safe cut: a raw byte slice could split a
 	// multi-byte character and emit invalid UTF-8 into the transcript.
 	cmd := contextmgr.Truncate(job.Command, maxJobNoticeCommandLen,

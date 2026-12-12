@@ -10,6 +10,7 @@
 // Run: node scripts/test_raw_html_literal.js
 const fs = require('fs');
 const path = require('path');
+const { pathToFileURL } = require('node:url');
 const { JSDOM } = require(require('node:path').join(__dirname, '..', 'tmp', 'gogen-jsdom', 'node_modules', 'jsdom'));
 
 const ROOT = path.join(__dirname, '..');
@@ -23,7 +24,7 @@ const escapeHtml = (str) => {
 };
 
 async function main() {
-  const { marked } = await import(path.join(VENDOR, 'marked.esm.js'));
+  const { marked } = await import(pathToFileURL(path.join(VENDOR, 'marked.esm.js')).href);
   marked.use({
     gfm: true,
     breaks: true,

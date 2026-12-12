@@ -37,6 +37,28 @@ func nativeShellAvailable() bool {
 	return err == nil
 }
 
+// Freeze the model-facing capability summary at startup, like the tool
+// definitions. Never include PATH contents or the user's directory names.
+var commandEnvironment = windowsCommandEnvironment(nativeShellAvailable())
+
+func windowsCommandEnvironment(native bool) string {
+	shell := "the embedded POSIX-style shell"
+	if native {
+		shell = "sh -c from PATH"
+	}
+	hint := "OS: Windows. execute_command uses " + shell + ", not the editor terminal. " +
+		"Prefer read_file, list_files and search_code; do not assume Unix utilities such as grep, sed or cat exist. " +
+		"Quote paths and use forward slashes. For CMD built-ins invoke cmd.exe /d /c explicitly."
+	for _, exe := range []string{"pwsh.exe", "powershell.exe"} {
+		if _, err := exec.LookPath(exe); err == nil {
+			return hint + " For PowerShell use " + exe + " -NoProfile -NonInteractive -Command 'Get-Location' (single-quote the script)."
+		}
+	}
+	return hint
+}
+
+const executeCommandDescription = "Run a command on Windows through sh if installed, otherwise an embedded POSIX-style shell. Invoke PowerShell or cmd.exe explicitly for their syntax. Command safety checks apply."
+
 // Windows ships no POSIX shell. When none is on PATH, command strings are
 // executed by the embedded pure-Go shell interpreter (mvdan.cc/sh, BSD-3):
 // it implements the shell semantics the agent's commands rely on — pipes,
@@ -221,7 +243,13 @@ func execHandler(ctx context.Context, args []string) error {
 	hc := interp.HandlerCtx(ctx)
 	path, err := interp.LookPathDir(hc.Dir, hc.Env, args[0])
 	if err != nil {
-		fmt.Fprintln(hc.Stderr, err)
+		// sleep is a PowerShell alias, not a program on stock Windows.
+		// Keep a real executable's behavior when present. Never retry
+		// arbitrary failed commands in a different shell.
+		if args[0] == "sleep" {
+			return embeddedSleep(ctx, args[1:], hc.Stderr)
+		}
+		fmt.Fprintf(hc.Stderr, "%v (Windows embedded shell: use an executable on PATH or invoke PowerShell or cmd.exe explicitly)\n", err)
 		return interp.ExitStatus(127)
 	}
 	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
@@ -245,6 +273,23 @@ func execHandler(ctx context.Context, args []string) error {
 	return nil
 }
 
+func embeddedSleep(ctx context.Context, args []string, stderr io.Writer) error {
+	if len(args) == 1 && strings.Trim(args[0], "0123456789.") == "" {
+		if d, err := time.ParseDuration(args[0] + "s"); err == nil {
+			timer := time.NewTimer(d)
+			defer timer.Stop()
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-timer.C:
+				return nil
+			}
+		}
+	}
+	fmt.Fprintln(stderr, "sleep: expected a nonnegative number of seconds")
+	return interp.ExitStatus(1)
+}
+
 // interpreterExit turns a failed process into a status the embedded shell
 // can return. mvdan.cc/sh stores that status in a uint8 and panics when a
 // non-nil error carries code 0 (Runner.Run, interp/api.go). Windows exit
@@ -264,6 +309,16 @@ func interpreterExit(ee *exec.ExitError) error {
 		return interp.ExitStatus(uint8(code))
 	}
 	return fmt.Errorf("exit code %d", code)
+}
+
+// interpreterExitCode unwraps the embedded shell's ExitStatus so background
+// jobs can report the same codes foreground execute_command prints.
+func interpreterExitCode(err error) (int, bool) {
+	var es interp.ExitStatus
+	if errors.As(err, &es) {
+		return int(es), true
+	}
+	return 0, false
 }
 
 // execEnvFromShell converts the interpreter's environment to exec format,

@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -207,7 +208,7 @@ func (s *Session) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-// Send writes text (submitting a carriage return when submit is true) and
+// Send writes text (submitting Enter when submit is true) and
 // waits until the output has been quiet for the settle interval or the timeout
 // elapses, then returns the output produced since the send began. A slow
 // command that is still producing output when the timeout fires returns what
@@ -230,6 +231,11 @@ func (s *Session) Send(text string, submit bool, timeout time.Duration) (SendRes
 	payload := text
 	if submit {
 		payload += "\r"
+		if runtime.GOOS == "windows" {
+			// Unlike a Unix PTY, a Windows stdin pipe has no line discipline.
+			// cmd.exe keeps waiting for input after a lone carriage return.
+			payload += "\n"
+		}
 	}
 	if payload != "" {
 		if _, err := s.Write([]byte(payload)); err != nil {
