@@ -24,13 +24,21 @@ The chat then asks for three things, and skips any that are already saved:
 
 ## Chat
 
+Use **+** in the sidebar header for **New Chat**, or press **Ctrl+N** (**Cmd+N** on macOS) while the GoGen chat has focus. The previous chat stays available in history. Starting a chat does not cancel a running turn in the previous one.
+
+The **Chat History** clock opens a searchable list of saved chats for this folder. Search by title, then use the arrow keys and Enter to open a chat. Escape closes the list without stopping a response. A blank chat also shows up to three recent chats. Unsent drafts stay with their chat while switching in the same sidebar, not across restarts.
+
+The same actions are available as **GoGen: New Chat** and **GoGen: Chat History** in the command palette, or `/new` and `/sessions` in the composer.
+
 You describe the change in the composer. Replies, thinking, and tool calls are separate blocks. **Hide tools** collapses the tool cards.
 
 **Act** lets the agent edit and run commands. **Plan** keeps the turn read-only. The model pill opens **GoGen: Choose Model**. The thinking control sets the reasoning level for this session. The ring beside them is how full the context window is. **Cancel** stops the turn that is running and drops messages you had queued behind it.
 
 A message sent while a turn is running waits, pinned above the composer. It is not copied into the transcript until that turn takes it. Each queued message runs as its own turn, in order. With **Join queued messages** on (Agent settings, `join_queued` in `.gogen/gogen.conf`), the messages typed during the same turn go out as one message, in the order they were typed. **Send now**, on the last of them, lets the current round finish, including the tools it already asked for; the queue then runs from its oldest message. **Remove** drops one queued message. A send gogen refuses (the queue is full, or another tab's turn holds the session) comes back into the composer, ahead of anything you typed since. In the terminal UI the same action is `s` in `/queue`. In the browser, **Send now** is on the last queued message.
 
-A delete, and a command the safety rules block, asks in an editor dialog. Closing that dialog denies the request.
+By default, deletes and commands that match the blocklist ask for approval in an editor dialog. Review the command and the reason. Closing the dialog denies the request. On Windows, the checks include common destructive CMD and PowerShell commands. They cannot determine everything a script will do.
+
+GoGen does not use your VS Code terminal profile for one-shot commands. On Windows it uses `sh` if available or an embedded POSIX-style shell, and can launch CMD or PowerShell explicitly. The optional persistent terminal normally starts `cmd.exe` and can also open PowerShell.
 
 When the folder has no config of its own yet, the sidebar asks whether to copy the config and guidelines that sit beside the gogen program, or to set the folder up in the chat. A copied config lands in `.gogen/gogen.conf`. A guidelines file keeps the same path it has beside the program. If the folder's `.gitignore` does not already ignore what was copied, the sidebar asks before adding it. `.gogen/` covers a guidelines file inside that directory. A guidelines file outside it, such as `GOGEN.md`, is added on its own line. A folder that already has a config keeps it. Saving settings writes that folder's file and leaves the file beside the program unchanged. A global config under `~/.config/gogen` is used only when gogen itself is started in global mode.
 
@@ -45,6 +53,8 @@ If the board is switched off, the tab says so and can turn it on. With the revie
 ## Settings
 
 **GoGen: Settings** edits the settings gogen stores for this folder. The pages are Agent, Subagents, Automations, Tools, Embeddings, Context, Security, Sessions, Providers, MCP, and Server.
+
+In **Context**, choose **Auto** to adapt to the selected model, **Custom** to pin individual budgets, or **Manual** to use all saved values. Existing configs without a mode keep Manual behavior. In Custom and Manual, a positive window overrides detection across models; set it to `0` to detect again. Hover over the chat's context ring to check the window source and response reserve. A provisional window is an estimate, not a confirmed server limit.
 
 That includes the endpoint and model, the code index, the project board, subagents, scheduled automations, web fetch and search, tree-sitter, context and compaction, the command guard, delete approval, and saved-session limits. A blank secret leaves the stored secret in place. MCP and the server options apply the next time gogen starts.
 

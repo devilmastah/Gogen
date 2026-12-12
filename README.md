@@ -19,6 +19,14 @@ It's built to be handed real work:
 - **Knows your project** — project guidelines, `AGENTS.md`/`CLAUDE.md`
   instructions, skills, and auto-detected test/lint commands shape how it
   works in your repo
+- **Local code navigation** — use `find_symbol` for definitions and
+  references, `call_graph` for callers or change impact, and `search_code`
+  for text. When you don't know a name, try `search_code` with `mode=keywords`
+  and a few concrete words like `refresh access token`. It can find
+  `refreshAccessToken` or `refresh_access_token` without an embedding provider.
+  Keyword search scans current files, ranks distinct words on nearby lines,
+  and returns one location per file for up to 12 files. It does not infer
+  synonyms. Narrow large trees with `path` and `glob`.
 - **Search by meaning** — optional and off until you turn `code_index` on
   and choose an embedding provider. It indexes the working folder into
   `.gogen/index` with that provider's model (a separate server is fine) and
@@ -29,7 +37,11 @@ It's built to be handed real work:
   unless `code_index_watch` is off. That watch does not build the first index.
   With tree-sitter on, a chunk is a function, method, or type, and a longer
   one is split on the chunk setting. With tree-sitter off, or a build without
-  it, the split is lines. `code_index_rerank` is off. Turn it on and a search
+  it, the split is lines. `code_index_embed_tokens` budgets each indexing
+  request conservatively at one estimated token per UTF-8 byte. Oversized
+  chunks are split. Changing the budget invalidates the old index identity
+  and causes a rebuild on the next refresh.
+  `code_index_rerank` is off. Turn it on and a search
   asks the rerank model to reorder the closest 24 chunks. An empty rerank
   provider uses the embedding provider. The embedding model is not sent as
   the reranker. A failure keeps the cosine order. At 20,000 stored chunks,
@@ -204,8 +216,9 @@ by renaming the old `.exe` first, because Windows does not allow overwriting
 a running program but does allow renaming it. Reload the VS Code window
 afterwards.
 
-The command tests need the Unix tools that come with Git for Windows. Put
-them on `PATH` before running `go test ./...`:
+Windows tests can use the embedded shell. To exercise the native `sh` path
+as well, put the Unix tools that come with Git for Windows on `PATH` before
+running `go test ./...`:
 
 ```powershell
 $env:PATH = "C:\Program Files\Git\usr\bin;" + $env:PATH
@@ -240,7 +253,7 @@ While in the TUI:
 | `exit`, `quit`, `/exit`, or `/quit` | Quit |
 | `dir <path>` | Change working directory |
 | `compact` or `/compact` | Manually compact conversation history |
-| `/smartcompact` | Smart compact for a long tool loop: `on`, `off`, or bare to toggle. Applies to this run; `/save-config` stores it. Default off |
+| `/smartcompact` | In Manual or Custom, use `on`, `off`, or bare to toggle smart compact. In Custom this pins the setting. Auto manages it. `/save-config` stores changes. |
 | `/contextmode` | Context mode: `default` or `deep_dive` (see deep dive below); bare shows the current mode. Applies to this run; `/save-config` stores it |
 | `/reindex` | Rebuild the code index. With `code_index` off, it says so and writes nothing |
 | `/models` | List available models |
@@ -271,13 +284,13 @@ Type `/help` for the full list.
 
 `/settings` opens the live settings panel: every value applies to the running
 process immediately. Rows are grouped into **Security** (command safety,
-allowlist, approvals, sandbox, command idle timeout), **Context** (context
+allowlist, approvals, sandbox, command idle timeout), **Context** (management mode, pins, context
 limit, compact threshold, keep-recent messages, tool-result cap, reserve
 tokens, last resort, smart compact, context mode), **Tools** (web fetch/search,
 tree-sitter, output spill), **Features** (project board and its ticket cap,
 subagents with their model, depth and concurrency, skills, terminal tools, code
 index, review agent, automations), **Index** (embedding provider and model,
-chunking, file watch, rerank), **Project** (test/lint command, workspace
+chunking, embedding request budget, file watch, rerank), **Project** (test/lint command, workspace
 instructions, join queued messages) and **Sessions** (saved-session retention,
 preserve reasoning). Enabling subagents or automations from the panel installs
 their host runner immediately; the tools and the scheduler follow the toggle.
@@ -362,6 +375,7 @@ review_agent_model: gpt-4o-mini  # default review model (empty = ticket override
 review_agent_thinking_level: high  # review agent reasoning effort (empty = inherit the workspace level)
 job_notices: off   # notify the session when a background command finishes
 join_queued: off   # send messages queued during a turn as one message
+context_management: auto  # auto | custom | manual (budget policy)
 context_mode: default  # default | deep_dive (long-running tasks: keep the current request through compaction)
 automations: off   # file-based cron scheduler: fire saved prompts as headless runs on a schedule
 status_display: auto  # off | auto (probe for the screen at startup) | on
@@ -369,12 +383,13 @@ status_display_host: statusscreen.local  # mDNS name, IP, or base URL of the dis
 status_display_token: ""                 # only if the display has a shared secret set
 status_display_source: ""                # display row name; empty = auto (gogen-<project folder>)
 skills: off        # skill tool (list/read over .gogen/skills + ~/.config/gogen/skills)
-terminal: off      # persistent terminal tool (open/send/read/signal/list/close actions) + bash_persistent
+terminal: off      # persistent terminal tool; also bash_persistent on Unix
 code_index: off    # search_meaning: embed this folder into .gogen/index
 code_index_provider: ""  # empty leaves the code index off; a name is from the Providers tab
 code_index_model: ""     # empty uses that provider's own model
 code_index_chunk_lines: 40
 code_index_chunk_overlap: 5
+code_index_embed_tokens: 30720  # estimated token budget per embedding batch
 code_index_watch: on     # on unless set to off; does not build the first index
 code_index_rerank: off
 code_index_rerank_provider: ""  # empty = the embedding provider
@@ -399,7 +414,7 @@ setting:
 
 | Key | `0` means |
 |-----|-----------|
-| `compact_threshold` | auto-compaction disabled (never compact automatically; manual `/compact` still works) |
+| `compact_threshold` | routine auto-compaction disabled; `/compact` and request-size protection still work |
 | `compact_keep_recent_messages` | keep nothing recent: only the first user message survives compaction, everything after it is summarized |
 | `max_tool_result_bytes` | no truncation cap on tool output |
 | `compact_reserve_tokens` | reserve no tokens for new messages after compaction |
@@ -410,8 +425,8 @@ Negative values are invalid for these settings and fall back to defaults
 forever). `compact_threshold` must be in `[0, 1]` when set (including the
 explicit `0` that disables auto-compaction); values outside that range fall
 back to `0.85`.
-Note that disabling auto-compaction means the full conversation is sent to the
-model each turn, so it will eventually exceed the model's context window.
+These context values apply in Manual or when pinned in Custom. Disabling
+routine compaction does not bypass the final check before a request is sent.
 
 The legacy `keep_recent_messages` key (and `GOGEN_KEEP_RECENT_MESSAGES` env
 var) is still accepted and mapped onto `compact_keep_recent_messages` with a
@@ -480,17 +495,62 @@ is passed.
 
 ### Context management
 
+Choose **Context management** in the Context settings in VS Code, the web
+app or `/settings` in the terminal. This controls budgets, independently
+of `context_mode` (how summaries preserve the current task).
+
+- **Auto** is the default for new projects. GoGen detects the serving window
+  and adjusts the reply reserve, compaction threshold, recent messages,
+  tool-result size and smart compact. It leaves saved values untouched.
+- **Custom** adapts everything except the settings you pin. A positive
+  `context_limit` always pins the window in Custom; `0` restores detection.
+  For example, to limit a local model to 32,768 tokens and keep a 4,096-token
+  reply reserve while leaving the other budgets automatic:
+
+  ```yaml
+  context_management: custom
+  context_limit: 32768
+  context_overrides: "compact_reserve_tokens"
+  compact_reserve_tokens: 4096
+  ```
+
+- **Manual** uses saved budgets, including explicit zeros. A zero window
+  still requests detection. Existing config files without a management
+  mode and legacy environment-only budgets default to Manual.
+
+`context_overrides` takes comma-separated keys: `compact_threshold`,
+`compact_keep_recent_messages`, `max_tool_result_bytes`, `compact_reserve_tokens`
+and `smart_compact`. In a hand-written Custom config, omitting the list pins
+the budget keys you supply; `context_overrides: ""` pins none of those five.
+Window pins apply across models. If a pin exceeds what the server reports,
+GoGen shows the discrepancy in settings and keeps your pin.
+
+When available, GoGen uses the running model's window from Ollama `/api/ps`,
+llama.cpp `/props` or compatible model metadata (including Strata). A model's
+training size or maximum output is not its serving window. With no window,
+GoGen works with a provisional 16,384 tokens. For recognized self-hosted
+models in Auto or unpinned Custom, a smaller advertised capacity lowers that
+budget. GoGen can check again after inference loads the model. Hover over the
+usage indicator or use `/context` to check the source, usage and reserve.
+
+All modes check for reply space before sending, including after tool calls.
+GoGen can shrink history to fit or refuse an oversized request, even with
+routine compaction disabled. These checks do not rewrite your settings.
+The table lists configured defaults, not the live adaptive values.
+
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `GOGEN_CONTEXT_LIMIT` | `0` | Manual token limit override (`0` = resolve from model) |
-| `GOGEN_COMPACT_THRESHOLD` | `0.85` | Fraction of context limit that triggers auto-compaction (the UI warns earlier, at 75%) |
+| `GOGEN_CONTEXT_MANAGEMENT` | `auto` for new projects | `auto`, `custom` or `manual` |
+| `GOGEN_CONTEXT_OVERRIDES` | unset | Comma-separated Custom pins; an explicit empty string clears the list |
+| `GOGEN_CONTEXT_LIMIT` | `0` | Window override in Custom or Manual (`0` = detect) |
+| `GOGEN_COMPACT_THRESHOLD` | `0.85` | Fraction of the window used to calculate the compaction trigger, before subtracting the reserve |
 | `GOGEN_COMPACT_KEEP_RECENT_MESSAGES` | `12` | Most recent messages kept verbatim when a compaction runs (older middle history is summarized; `0` keeps only the first user message) |
 | `GOGEN_MAX_TOOL_RESULT_BYTES` | `262144` | Max bytes for tool output before truncation (matches web_fetch's 256 KB limit) |
 | `GOGEN_OUTPUT_SPILL` | `on` | Spill oversized tool output to `.gogen/spill/` (session-scoped; global mode: `~/.local/share/gogen/spill/`) so the inline result is a head/tail preview + locator to the saved file, instead of a lossy head-only truncation (`on`/`off`) |
-| `GOGEN_COMPACT_RESERVE_TOKENS` | `4000` | Tokens reserved for new messages after compaction |
+| `GOGEN_COMPACT_RESERVE_TOKENS` | `4000` | Tokens reserved for a response on each request |
 | `GOGEN_COMPACT_LAST_RESORT` | `condense` | `condense` or `error`: what happens when a single message cannot fit the context window even after all compaction (e.g. a fresh session whose first message is bigger than the window) |
 | `GOGEN_SMART_COMPACT` | `off` | `on` or `off` (`smart_compact` in `.gogen/gogen.conf`). When on, a tool loop that crosses the compact threshold is compacted before the next tool runs, and a thinking stream stops with room left to summarize. A tool call the model has already written runs once, after the summary. Also on the web Context tab and via `/smartcompact` |
-| `GOGEN_CONTEXT_MODE` | `default` | `default` or `deep_dive` (`context_mode` in `.gogen/gogen.conf`, or **Context mode** on the Context tab in the browser and the VS Code sidebar, or `/contextmode` in the terminal UI). See deep dive below |
+| `GOGEN_CONTEXT_MODE` | `default` | `default` or `deep_dive` (`context_mode` in `.gogen/gogen.conf`, or **Summary style** on the Context tab in the browser and the VS Code sidebar, or `/contextmode` in the terminal UI). See deep dive below |
 
 When a single message is too large for the window, there is no middle history
 to summarize — the message is the head and every request would be refused.
@@ -510,29 +570,34 @@ largest message whose replacement fits. A provider refusal while the
 estimate is still under the window is separate: the message compaction
 would have left verbatim is condensed when it is larger than the middle.
 
-Smart compact stays off unless you turn it on, so the usual path is unchanged:
-auto-compaction runs when the latest message is from you. Turn it on
-(`smart_compact: on`, `GOGEN_SMART_COMPACT=on`, the Context tab, or
-`/smartcompact on`) when a model spends a long run thinking and calling tools
-without coming back. Once the conversation crosses the compact threshold, GoGen
+Auto enables smart compact. Custom follows the effective compaction threshold
+unless you pin `smart_compact`. Manual defaults to off. With smart compact
+off, routine compaction runs at a user-message boundary. With it on, GoGen
+also checks long tool loops. Once the conversation crosses the compact threshold, GoGen
 summarizes before the next tool runs, then executes the tool call the model
-already wrote, once. If the thinking stream itself nears the window, it stops
-at the compact reserve plus 4,000 tokens, which leaves room for the summary. A
+already wrote, once. If the thinking stream itself nears the window, GoGen
+can stop it early to leave room for the summary. A
 complete tool call still runs after that summary. A cut in the middle of the
 arguments is dropped, and the model continues from the summary and a short
-excerpt. `compact_threshold: 0` still means "never compact automatically": it
+excerpt. An effective `compact_threshold: 0` disables routine summaries: it
 closes the budget tier and the window-reserve tier alike. The mid-think stop
 still uses the window, but nothing is summarized, so an unfinished tool call is
 dropped and the turn ends with a note to run `/compact`, raise
 `compact_threshold`, or start a new session. A complete tool call still runs.
 
-`context_mode` chooses how the model is told about context, and how
-compaction treats the request it is working on. `default` keeps the usual
-behavior: compaction keeps the first user message and the most recent
-messages verbatim and summarizes everything in between, and the system prompt
-tells the model to pin facts with `context_pin_last` and summarize its
-progress when context gets tight. A summary that replaces one message is
-kept.
+`context_mode` selects the **Summary style**. Both styles use the same
+system prompt. Neither adds context-management instructions to ordinary
+chat turns. `default` keeps the first user message and the most recent
+messages verbatim and summarizes everything in between.
+
+`deep_dive` also tries to keep your latest substantive request word for
+word. For example, if you ask “Refactor the parser without changing its
+public API” and later say “yes, continue”, the parser request stays in
+place. GoGen still sends your reply and includes it in the work history.
+It recognizes a small set of standalone English replies such as “OK” and
+“keep going”. A correction, a choice like “2”, or a message with an image
+becomes the new request. Deep Dive asks the summarizer to carry forward
+earlier constraints that still apply and respect later corrections.
 
 Every compaction summary also carries a deterministic session-state manifest
 (`[Session state — deterministic, regenerated at compaction]`): the live
@@ -557,28 +622,21 @@ miss is not recorded as a failure. A summarizer error on that condensation
 does not spend the retry either. That error is recorded, so it is not
 tried again until the history is shorter. A summary that leaves the estimate at or over the window
 does not spend the overflow retry. Last resort runs on that history, and
-the retry is spent only when the result is under the window. `deep_dive` is for long-running tasks,
-usually together with smart compact:
+the retry is spent only when the result is under the window.
 
-- Compaction also keeps your latest request verbatim. The head is the
-  first real user request. Job notices, subagent notices, and `read_image`
-  captions before that head stay with it, and the session summary starts
-  after that first request. History becomes: that head, a summary of the
-  session before the current request, the request, a progress summary of
-  the work since, and the recent messages. A
-  later compaction in the same turn rewrites only the progress summary, so
-  everything up to the request stays identical (and stays in the provider's
-  prompt cache). Your next message becomes the new request, and the older
-  parts fold into the first summary. The first compaction after a new
-  request therefore makes two summarizer calls, one after the other; the
-  second reuses the first one's cached history up to the request. Later
-  compactions in the same turn usually make one. When the work since the
-  request is still too small to summarize, compaction moves more of the
-  recent messages into it rather than counting the attempt as failed. Job
-  and subagent notices, and the image messages `read_image` adds, do not
-  count as a request. When your latest
-  request is already among the recent messages, compaction summarizes
-  everything before them as usual. When the conversation no longer fits
+How `deep_dive` handles long-running tasks:
+
+- The first real user request stays at the start, along with any earlier
+  notices. Job notices, subagent notices and `read_image` captions never
+  count as user requests.
+- If the current task is already at the start or in the recent messages,
+  one summary covers the middle. Otherwise, GoGen can make two summarizer
+  calls: one for the session before the task and one for progress since.
+  The task itself stays between those summaries. Later compactions on
+  the same task usually update only the progress summary, so the provider
+  can reuse the cached prefix. A new instruction moves the previous task
+  into the session summary.
+- When the conversation no longer fits
   and this layout cannot shrink it enough (for example, the request itself
   is most of the window), compaction uses the single summary instead, which
   summarizes the request with the rest. That happens when the estimate is
@@ -619,17 +677,9 @@ usually together with smart compact:
   and everything after it through compaction. When nothing outside that
   stretch can bring the view under the window, last resort condenses the
   largest message in the stretch whose replacement fits.
-- The system prompt says that history is compacted automatically, that notes
-  worth keeping belong in the todo list (it survives compaction), and that
-  the model should not stop or shorten its work because of context size. It
-  does not suggest `context_pin_last`: a pin keeps everything after the pinned
-  message verbatim, which in a long turn leaves compaction nothing to free.
-  With `compact_threshold: 0` nothing is compacted automatically, so the
-  prompt keeps the default advice. A custom `system_prompt` without the
-  default sentence is sent unchanged.
 
 In the terminal UI, `/contextmode deep_dive` or `/contextmode default`
-switches every live session from the next model call, and `/contextmode`
+switches every live session from the next compaction, and `/contextmode`
 alone shows the current mode. `/save-config` stores it.
 
 After each agent turn, GoGen shows context usage in the CLI (dim line) and web UI (sidebar meter). Use `/context` for a detailed breakdown. When the provider returns usage stats (`prompt_tokens` from the API, including streaming with `include_usage`), the display labels this as **last request**; otherwise it falls back to a local token estimate.
@@ -642,6 +692,15 @@ After each agent turn, GoGen shows context usage in the CLI (dim line) and web U
 | `GOGEN_COMMAND_ALLOWLIST` | *(empty)* | Comma-separated allowed command prefixes (allowlist mode) |
 | `GOGEN_DELETE_APPROVAL` | `required` | Set to `off` to skip delete confirmation |
 | `GOGEN_COMMAND_APPROVAL` | `required` | What a blocklisted command does: `required` asks for approval (and refuses it when nobody can be asked), `off` refuses it without prompting. Never allows a blocked command — that is `GOGEN_COMMAND_SAFETY=off` |
+
+On Windows, the guard also checks for common destructive commands such as
+`Remove-Item` (including `rm`), `del`, `rd`, disk formatting, registry deletion,
+`robocopy /MIR` and `git reset --hard`. It checks common PowerShell and CMD
+invocations and flags encoded PowerShell commands for review. In blocklist mode
+an approval covers only the displayed command, once. In allowlist mode these
+matches are refused even if the shell itself is allowed. These are text checks,
+not a sandbox: scripts, generated commands and input split across calls can
+escape detection, and harmless text can sometimes match.
 
 ### Command execution
 
@@ -659,7 +718,20 @@ var win when both are present. Note the semantics change: the old value capped
 total runtime, so an existing `command_timeout_secs: 600` now tolerates 600s
 of silence rather than 600s total.
 
-`execute_command` (foreground and background) runs each command through
+**Windows:** `execute_command` (foreground and background) uses `sh -c` when
+`sh` is on GoGen's `PATH`, otherwise an embedded POSIX-style shell. It does
+not inherit the editor's terminal profile. Shell syntax such as `&&` and pipes
+works, but Unix utilities may not be installed. The embedded shell supports
+`sleep` with numeric seconds when no executable is available. Use `cmd.exe /d /c dir`
+for CMD built-ins or `powershell.exe -NoProfile -NonInteractive -Command 'Get-Location'`
+for PowerShell (`pwsh.exe` if installed). Single quotes keep the outer shell
+from expanding PowerShell variables.
+
+The optional Windows `terminal` tool starts `COMSPEC` (normally `cmd.exe`)
+unless a shell such as `powershell.exe` is requested. It uses pipes, not a
+full-screen terminal. Use the syntax of the shell reported by `open`.
+
+**Unix:** `execute_command` (foreground and background) runs each command through
 **bash** when `bash` is on `PATH`, and through POSIX `sh` otherwise, so
 bash-only syntax (`[[ ]]`, arrays, `$'…'`, process substitution) works without
 a failed round trip on a machine that has bash. `$0` reports the shell that
@@ -831,13 +903,14 @@ the server process):
 | `GOGEN_JOB_NOTICES` | off | Set to `on` to notify the session when a background command finishes (injects a summary + runs a turn); live-toggleable from the web settings modal (Agent) |
 | `GOGEN_JOIN_QUEUED` | off | Set to `on` to send the user messages queued back to back during a turn as one message instead of one turn each; live-toggleable from the Agent settings in the browser and the VS Code sidebar |
 | `GOGEN_SKILLS` | off | Set to `on` to enable the skill tool (`skill` list/read over `.gogen/skills` + `~/.config/gogen/skills`); live-toggleable from the web settings modal (Tools) |
-| `GOGEN_TERMINAL` | off | Set to `on` to enable the persistent-terminal feature tools: `terminal` (actions `open`/`send`/`read`/`signal`/`list`/`close` over session-scoped PTY sessions) and `bash_persistent` (a per-session shell whose cwd/env persist across calls; it bypasses the fresh-process model of `execute_command`). The command guard applies to `bash_persistent`; the PTY `send` action writes raw stdin, so the guard does not apply to it. Live-toggleable from the web settings modal (Tools) |
+| `GOGEN_TERMINAL` | off | Set to `on` to enable `terminal` (open/send/read/signal/list/close) and, on Unix, `bash_persistent`. The guard checks `bash_persistent` and submitted terminal lines. On Windows it also checks nonblank input with `submit=false`. Toggle live in Tools settings. |
 | `GOGEN_AGENT_INSTRUCTIONS` | off | Set to `on` to load `AGENTS.md` / `CLAUDE.md` workspace instruction files (below the project guidelines); live-toggleable from the web settings modal (Agent) |
 | `GOGEN_CODE_INDEX` | off | Set to `on` to index the working folder. `search_meaning` is registered only when an embedding provider is also set |
 | `GOGEN_CODE_INDEX_PROVIDER` | *(empty)* | Embedding provider. Empty leaves the code index off |
 | `GOGEN_CODE_INDEX_MODEL` | *(empty)* | Embedding model. Empty uses the chosen provider's own model. An empty model with no provider model is an error, and the chat model is not sent on its own |
 | `GOGEN_CODE_INDEX_CHUNK_LINES` | `40` | Lines in one chunk, from 10 to 200 |
 | `GOGEN_CODE_INDEX_CHUNK_OVERLAP` | `5` | Lines shared by neighboring chunks. `0` is kept |
+| `GOGEN_CODE_INDEX_EMBED_TOKENS` | `30720` | Estimated tokens per indexing request (one per UTF-8 byte). Valid range 256–1,048,576; other values use the default |
 | `GOGEN_CODE_INDEX_WATCH` | on | Refresh a changed file after a second of quiet once an index exists. An explicit `off` is the only value that stops it. The watch does not build the first index |
 | `GOGEN_CODE_INDEX_RERANK` | off | Set to `on` to ask the rerank model to reorder the closest 24 chunks. A failure keeps the cosine order |
 | `GOGEN_CODE_INDEX_RERANK_PROVIDER` | *(empty)* | Rerank provider. Empty uses the embedding provider's base URL and key |
@@ -1327,13 +1400,13 @@ The agent has access to the following tools:
 | `list_definitions` | List functions/types with line numbers (tree-sitter AST, text fallback) |
 | `write_file` | Create a new file (refuses existing paths) |
 | `execute_command` | Run a shell command (with safety guardrails) |
-| `replace_in_file` | Replace a literal string in a file (optional `replace_all`) |
+| `replace_in_file` | Replace a unique literal block; LF and CRLF match, spaces and tabs must be exact (optional `replace_all`) |
 | `delete` | Delete a file or empty directory (requires approval; non-empty directories refused) |
-| `patch_file` | Apply surgical unified diff(s) (preferred; `dry_run`, `fuzzy`) |
+| `patch_file` | Apply unified diffs for multi-hunk edits (`dry_run`, `fuzzy`) |
 | `show_diff` | Show git diff (working tree or path) |
-| `search_code` | Regex/literal search across the codebase (optional `context_lines`) |
+| `search_code` | Regex/literal search (default `mode=text`, optional `context_lines`), or local ranked word search (`mode=keywords`, case insensitive, 1–32 distinct terms in `pattern`) |
 | `search_meaning` | Search this folder by meaning when `code_index` is on and an embedding provider is set. `query` is required. `path` is an optional subdirectory. Plan mode allows it. Building the index sends file text to the embedding provider |
-| `find_symbol` | Locate a symbol: `kind=def` (definition) or `refs` (references) |
+| `find_symbol` | Locate an identifier: `kind=def` (definitions) or `refs` (references; text fallback in mixed results is labeled). Search by method name for implementation candidates, then check signatures. |
 | `git` | Git history/status/diff: `action=log`, `status`, `show` (read-only; plan mode) |
 | `git_blame` | Git blame for a file: which commit last modified each line (hash, author, date, content); optional `ref`, and `line_start`/`line_end` together to blame a range of a large file (read-only) |
 | `git_commit` | Commit (requires staged files) |
@@ -1343,7 +1416,7 @@ The agent has access to the following tools:
 | `download_file` | Download a raw file into the workspace (binary-safe, SSRF-protected) |
 | `find_file` | Find files by name (case-insensitive substring) |
 | `rename_symbol` | Rename a symbol across files (AST or text fallback) |
-| `call_graph` | Call relationships / impact analysis for a symbol (`direction=impact`) |
+| `call_graph` | Call sites by name, not type-resolved. Go uses the standard parser even without CGO; other languages use syntax and text heuristics. `direction=impact` estimates risk from references and mentions of their file paths within `path` and `glob`, not a resolved import graph. |
 | `todo` | Manage todo items: add/list/done/remove/clear |
 | `board` | Project kanban board (when `board: on`): list/show/add/update/claim/move/block/comment/done/remove (update edits title/description/priority/context; remove deletes a card entirely). Available in plan mode too — the board is the coordination exception |
 | `subagent` | Spawn a nested agent session for a job (when `subagent: on`); the bounded final report returns as the foreground tool result. Set `run_in_background=true` to return a child id immediately and receive a compact terminal event when it finishes. Subagents cannot spawn subagents by default (`subagent_max_depth`) |
@@ -1367,11 +1440,28 @@ With `mcp_tool_mode: inline`, server tools are instead listed individually.
 
 Additional tools arrive at runtime from connected MCP servers as `mcp_<server>_<tool>` (inline mode). The system prompt carries the `Additional mcp_* tools may be available.` line only while such a registry is attached — with MCP off (the default) the session never advertises tools it does not have.
 
+### Line endings in file tools
+
+`read_file` and `read_files` show LF line breaks and omit the leading UTF-8
+byte order mark. A multiline block copied from a read therefore works with
+`replace_in_file` on a CRLF checkout too. If two blocks differ only in their
+line endings, the tool asks for more context unless `replace_all` is set.
+
+When editing, `replace_in_file` and `patch_file` preserve the original UTF-8
+mark and line endings outside the change, even in mixed files. Inserted lines
+inherit the local style. This works the same on Windows, Linux and macOS.
+
+For **new text files**, `write_file` and creation patches prefer an explicit
+Git `eol` attribute when the workspace is a Git root and Git is available.
+Otherwise they use matching project `.editorconfig` `end_of_line` rules
+(`lf` or `crlf`, common globs) and fall back to LF. These rules do not
+reformat existing files.
+
 ## Safety
 
 - **Command Guard** — Shell commands are filtered through a safety layer. In `blocklist` mode, dangerous patterns (`sudo`, `rm -rf /`, `curl | bash`) are not hard-blocked: the agent asks for explicit user approval before running them, and refuses them outright when nobody can be asked (unattended or headless turns). Set `GOGEN_COMMAND_APPROVAL=off` (or the Security settings entry) to keep the blocklist but skip the prompt — such commands are then refused, never prompted for. In `allowlist` mode, only explicitly listed commands may run. Set `GOGEN_COMMAND_SAFETY=off` to disable the guard entirely.
 - **Delete Approval** — File deletion requires explicit user confirmation before proceeding (unless `GOGEN_DELETE_APPROVAL=off`).
-- **Patch-First Edits** — The agent prefers `patch_file` (unified diffs) over full file rewrites to minimize accidental data loss.
+- **Targeted edits** — The agent uses `replace_in_file` for literal changes and `patch_file` for multi-hunk edits. `write_file` refuses to overwrite an existing file.
 - **Syntax Checking** — After edits, syntax errors are detected via tree-sitter for supported languages.
 
 ## Development

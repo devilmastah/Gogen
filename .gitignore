@@ -31,6 +31,7 @@
 # --- Scratch work ---
 # tmp/ holds ad-hoc probes and repro scripts; not part of the module surface.
 /tmp/
+/trash/
 
 # --- Project configuration ---
 # .gogen/ holds local runtime state (config, models cache, sessions, board,
