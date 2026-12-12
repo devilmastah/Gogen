@@ -30,54 +30,57 @@ func (e *Executor) FindReferences(ctx context.Context, symbol, subpath, glob str
 		return "", err
 	}
 
-	// Collect AST matches using shared helper. skips collects unreadable
-	// subtrees from the AST walk so a partial result is flagged.
 	skips := &walkSkips{}
-	var astMatches []string
-	astFiles := 0
-	limitHit := false
-	if treesitter.Enabled() {
-		err = e.walkSymbolReferences(ctx, searchRoot, relPrefix, glob, symbol, skips,
-			func(filePath string, refs []treesitter.Reference, content []byte) error {
-				astFiles++
-				astMatches = append(astMatches, treesitter.FormatReferenceMatches(filePath, refs)...)
-				if len(astMatches) >= searchMaxMatches {
-					limitHit = true
-					return errReferenceLimit
-				}
-				return nil
-			})
-		if err != nil && !errors.Is(err, errReferenceLimit) {
+	if !treesitter.Enabled() || len(treesitter.BundledLanguages()) == 0 {
+		pattern := `\b` + regexp.QuoteMeta(symbol) + `\b`
+		textOut, err := e.SearchCode(ctx, pattern, subpath, glob, 0, false)
+		if err != nil {
 			return "", err
 		}
-	}
-
-	var b strings.Builder
-	// The AST pass already produced results — report them and skip the
-	// redundant second tree walk. The text pass only runs as a fallback when
-	// AST found nothing (unsupported language or no matches).
-	if len(astMatches) > 0 {
-		fmt.Fprintf(&b, "References for %q (%d via AST in %d files):\n", symbol, len(astMatches), astFiles)
-		b.WriteString(strings.Join(astMatches, "\n"))
-		if limitHit {
-			// Standard truncation footer: the "\n… truncated (" prefix is the
-			// upstream marker contextmgr/spill key on (HasTruncationMarker), so
-			// later byte caps treat this result as already-partial. The hint
-			// points at the tool's own subpath/glob params for retrieval.
-			fmt.Fprintf(&b, "\n… truncated (showing first %d matches; narrow with subpath/glob for more)", len(astMatches))
+		if strings.HasPrefix(textOut, "No matches found") {
+			return fmt.Sprintf("No references found for %q", symbol), nil
 		}
-		return b.String() + skips.footer(), nil
+		return "References for " + symbol + " (text search):\n" + textOut, nil
 	}
 
-	// Text search fallback
-	pattern := `\b` + regexp.QuoteMeta(symbol) + `\b`
-	textOut, err := e.SearchCode(ctx, pattern, subpath, glob, 0, false)
-	if err != nil {
+	var matches []string
+	var astFiles, textFiles, outputBytes int
+	err = e.walkSymbolReferences(ctx, searchRoot, relPrefix, glob, symbol, skips,
+		func(rel string, refs []treesitter.Reference, ast bool) error {
+			if ast {
+				astFiles++
+			} else {
+				textFiles++
+			}
+			refs = refs[:min(len(refs), searchMaxMatches-len(matches))]
+			for _, ref := range refs {
+				line := fmt.Sprintf("%s:%d:%s", rel, ref.Line, ref.Text)
+				if !ast {
+					line = "[text] " + line
+				}
+				outputBytes += len(line) + 1
+				if outputBytes > searchMaxOutputBytes {
+					return errReferenceLimit
+				}
+				matches = append(matches, line)
+			}
+			if len(matches) == searchMaxMatches {
+				return errReferenceLimit
+			}
+			return nil
+		})
+	if err != nil && !errors.Is(err, errReferenceLimit) {
 		return "", err
 	}
-
-	if strings.HasPrefix(textOut, "No matches found") {
+	if len(matches) == 0 && err == nil {
 		return fmt.Sprintf("No references found for %q", symbol) + skips.footer(), nil
 	}
-	return "References for " + symbol + " (text search):\n" + textOut + skips.footer(), nil
+	var b strings.Builder
+	method := referenceMethod(astFiles > 0, textFiles > 0)
+	fmt.Fprintf(&b, "References for %q (%d via %s in %d files):\n", symbol, len(matches), method, astFiles+textFiles)
+	b.WriteString(strings.Join(matches, "\n"))
+	if errors.Is(err, errReferenceLimit) {
+		fmt.Fprintf(&b, "\n… truncated (showing first %d matches; narrow with subpath/glob for more)", len(matches))
+	}
+	return b.String() + skips.footer(), nil
 }

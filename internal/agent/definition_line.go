@@ -156,9 +156,12 @@ func definitionSearchPattern(symbol string, kinds ...string) string {
 			continue
 		}
 		if kind == "func" {
-			branches = append(branches, `\b`+kw+`\s+`+q+`\s*\(`)
+			// A generic Go function starts its type parameters before '('.
 			if kw == "func" {
+				branches = append(branches, `\bfunc\s+`+q+`\s*[\[(]`)
 				branches = append(branches, `\bfunc\s*\([^)]*\)\s+`+q+`\s*\(`)
+			} else {
+				branches = append(branches, `\b`+kw+`\s+`+q+`\s*\(`)
 			}
 		} else {
 			branches = append(branches, `\b`+kw+`\s+`+q+`\b`)

@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -66,7 +67,7 @@ func (e *Executor) findDefinitionText(ctx context.Context, subpath, glob, symbol
 	// isDefinitionLine and the list_definitions text outline) covering
 	// functions (incl. Go methods with receivers), types, classes and
 	// const/var/let bindings.
-	pattern := definitionSearchPattern(symbol, "func", "type", "class", "const", "var")
+	pattern := definitionSearchPattern(symbol, "func", "type", "class", "const", "var", "interface", "trait", "struct", "enum")
 
 	// Structured results, not SearchCode's rendered text: the context-free
 	// rendering groups hits under a bare path line, so parsing it here kept
@@ -98,7 +99,11 @@ func (e *Executor) findDefinitionAST(ctx context.Context, searchRoot, relPrefix,
 	}
 
 	var defs []string
+	needle := []byte(symbol)
 	err := e.walkReadableFiles(ctx, searchRoot, relPrefix, glob, skips, true, func(path, rel string, content []byte) error {
+		if !bytes.Contains(content, needle) {
+			return nil
+		}
 		defList, err := treesitter.ListDefinitions(path, content)
 		if err != nil {
 			return nil

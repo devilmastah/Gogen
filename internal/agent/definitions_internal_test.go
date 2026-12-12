@@ -111,7 +111,7 @@ func TestDefinitionSearchPattern(t *testing.T) {
 		{"def M():", true},
 		{"function M() {}", true},
 		{"fn M() {", true},
-		{"func M[T any]()", false}, // generic methods: recall gap, gated by isDefinitionLine
+		{"func M[T any]()", true},
 		{"func N()", false},
 		{"x := M()", false},
 	}

@@ -46,7 +46,7 @@ type walkOpts struct {
 
 // walkTree is the shared file-walk skeleton used by every Executor tree
 // walker (ListFiles, GlobFiles, RepoOverview, SearchCode's Go fallback,
-// ReplaceInTree, FindFile, walkSymbolReferences, walkSymbolReferencesText,
+// ReplaceInTree, FindFile, walkSymbolReferences, searchKeywords,
 // findDefinitionAST, renameWithAST, renameWithText). One place owns the
 // policy that would otherwise drift between the copies:
 //

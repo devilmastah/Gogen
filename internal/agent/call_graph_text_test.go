@@ -40,8 +40,7 @@ func TestCallGraphWithTextSingleWalkFeedsBothHalves(t *testing.T) {
 				{Name: "helper", File: "caller2.go", Line: 4},
 				{Name: "helper", File: "caller2.go", Line: 5},
 			},
-			// Only the definition LINE is scanned (best-effort text search):
-			// keywords/package names and the symbol itself are filtered out.
+			// Text search filters keywords/package names and the symbol itself.
 			wantCallees: []FunctionRef{
 				{Name: "a", File: "shared.go", Line: 3},
 				{Name: "Println", File: "shared.go", Line: 3},
@@ -85,9 +84,9 @@ func TestCallGraphWithTextSingleWalkFeedsBothHalves(t *testing.T) {
 				}
 			}
 			exec := NewExecutor(dir)
-			result, err := exec.callGraphWithText(context.Background(), dir, "", "", tc.symbol, &walkSkips{})
+			result, err := exec.collectCallGraph(context.Background(), dir, "", "", tc.symbol, &walkSkips{}, false)
 			if err != nil {
-				t.Fatalf("callGraphWithText: %v", err)
+				t.Fatalf("collectCallGraph: %v", err)
 			}
 			if result.Method != "text" {
 				t.Fatalf("method = %q, want text", result.Method)

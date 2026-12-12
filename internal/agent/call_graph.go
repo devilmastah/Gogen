@@ -1,8 +1,13 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"path/filepath"
 	"regexp"
 	"strings"
 
@@ -16,7 +21,7 @@ type CallGraphResult struct {
 	Symbol  string
 	Callers []FunctionRef
 	Callees []FunctionRef
-	Method  string // "ast" or "text"
+	Method  string // "AST", "text", or a mix
 }
 
 type FunctionRef struct {
@@ -26,16 +31,13 @@ type FunctionRef struct {
 }
 
 // CallGraph analyzes the call graph for a symbol.
-// Uses tree-sitter for supported languages, falls back to text patterns.
+// Uses the Go parser, tree-sitter or text patterns on a per-file basis.
 func (e *Executor) CallGraph(ctx context.Context, symbol, subpath, glob string, direction string) (string, error) {
 	if symbol == "" {
 		return "", fmt.Errorf("symbol is required")
 	}
-	// The "impact" direction serves the change-impact analysis that used to be
-	// a separate tool: dependents (all references, not just call sites),
-	// transitive blast radius, and a risk score/recommendation.
 	if direction == "impact" {
-		return e.DependencyAnalysis(ctx, symbol, subpath)
+		return e.dependencyAnalysis(ctx, symbol, subpath, glob)
 	}
 
 	searchRoot, relPrefix, err := e.searchRoot(subpath)
@@ -47,20 +49,7 @@ func (e *Executor) CallGraph(ctx context.Context, symbol, subpath, glob string, 
 	// incomplete call graph is flagged.
 	skips := &walkSkips{}
 
-	// Use AST fallback pattern: try AST first, then text search
-	fallback := &ASTFallback[*CallGraphResult]{
-		ASTFunc: func() (*CallGraphResult, error) {
-			return e.callGraphWithAST(ctx, searchRoot, relPrefix, glob, symbol, skips)
-		},
-		TextFunc: func() (*CallGraphResult, error) {
-			return e.callGraphWithText(ctx, searchRoot, relPrefix, glob, symbol, skips)
-		},
-		HasResult: func(r *CallGraphResult) bool {
-			return r != nil && (len(r.Callers) > 0 || len(r.Callees) > 0)
-		},
-	}
-
-	result, err := fallback.Run()
+	result, err := e.collectCallGraph(ctx, searchRoot, relPrefix, glob, symbol, skips, true)
 	if err != nil {
 		return "", err
 	}
@@ -90,124 +79,54 @@ func isDefinitionLine(line, symbol string) bool {
 	return false
 }
 
-// isCallSite checks whether a line contains a call to the symbol (not a definition).
-func isCallSite(line, symbol string) bool {
-	if isDefinitionLine(line, symbol) {
-		return false
-	}
-	// Look for symbol( or .symbol(
-	idx := strings.Index(line, symbol+"(")
-	if idx < 0 {
-		idx = strings.Index(line, "."+symbol+"(")
-		if idx >= 0 {
-			idx++ // skip the dot
-		}
-	}
-	return idx >= 0
-}
-
-func (e *Executor) callGraphWithAST(ctx context.Context, searchRoot, relPrefix, glob, symbol string, skips *walkSkips) (*CallGraphResult, error) {
-	result := &CallGraphResult{Symbol: symbol, Method: "ast"}
-
-	err := e.walkSymbolReferences(ctx, searchRoot, relPrefix, glob, symbol, skips,
-		func(filePath string, refs []treesitter.Reference, content []byte) error {
-			lines := strings.Split(string(content), "\n")
-
-			// Find the function definition for this symbol to extract callees.
-			defLine := findDefinitionLine(lines, symbol)
-
-			for _, ref := range refs {
-				if ref.Line-1 >= len(lines) {
-					continue
-				}
-				line := lines[ref.Line-1]
-
-				// Call sites are the callers of the symbol.
-				if isCallSite(line, symbol) {
-					result.Callers = append(result.Callers, FunctionRef{
-						Name: symbol,
-						File: filePath,
-						Line: ref.Line,
-					})
-				}
-			}
-
-			// Extract callees from the function body.
-			if defLine > 0 {
-				callees := extractCalleesFromBody(lines, defLine, symbol)
-				for _, c := range callees {
-					result.Callees = append(result.Callees, FunctionRef{
-						Name: c,
-						File: filePath,
-						Line: defLine, // approximate: function definition line
-					})
-				}
-			}
-
-			return nil
-		})
-
-	// Deduplicate
-	result.Callers = dedupeFunctionRefs(result.Callers)
-	result.Callees = dedupeFunctionRefs(result.Callees)
-	return result, err
-}
-
-func (e *Executor) callGraphWithText(ctx context.Context, searchRoot, relPrefix, glob, symbol string, skips *walkSkips) (*CallGraphResult, error) {
-	result := &CallGraphResult{Symbol: symbol, Method: "text"}
-
-	// ONE walk feeds both halves of the text fallback. This used to call
-	// walkSymbolReferencesText twice — once for the call-site pattern
-	// (→ Callers) and once for the definition pattern (→ Callees) — so every
-	// file was read, split and regex-scanned twice per call_graph call. Both
-	// patterns are compiled once here (as walkSymbolReferencesText does) and
-	// applied to each file's lines in a single pass; the two lists are still
-	// filled independently, so their contents AND order are unchanged (walk
-	// order is the same, and within a file both append in line order).
+func (e *Executor) collectCallGraph(ctx context.Context, searchRoot, relPrefix, glob, symbol string, skips *walkSkips, syntax bool) (*CallGraphResult, error) {
+	result := &CallGraphResult{Symbol: symbol}
+	needle := []byte(symbol)
+	var hasAST, hasText bool
 	callPattern := `\b` + regexp.QuoteMeta(symbol) + `\s*\(`
 	callRe, err := compileSearchPattern(callPattern, false)
 	if err != nil {
 		return nil, err
 	}
-	// The definition pattern is a recall filter built from the shared keyword
-	// table (includes Go methods with receivers); isDefinitionLine gates the
-	// matches so this agrees with the caller-detection path.
-	defRe, err := compileSearchPattern(definitionSearchPattern(symbol, "func"), false)
-	if err != nil {
-		return nil, err
-	}
-
 	err = e.walkReadableFiles(ctx, searchRoot, relPrefix, glob, skips, false,
 		func(path, rel string, content []byte) error {
+			if !bytes.Contains(content, needle) {
+				return nil
+			}
+			if syntax && filepath.Ext(path) == ".go" && result.addGoCalls(rel, content) {
+				hasAST = true
+				return nil
+			}
+			// A nil line set means text fallback, an empty one means the
+			// grammar found no identifiers (e.g. a comment-only match).
+			var identifiers map[int]bool
+			if syntax && treesitter.ReferenceSearchSupported(path) {
+				if refs, err := treesitter.FindSymbolReferences(path, content, symbol); err == nil {
+					identifiers = make(map[int]bool, len(refs))
+					for _, ref := range refs {
+						identifiers[ref.Line] = true
+					}
+					hasAST = true
+				}
+			}
+			hasText = hasText || identifiers == nil
 			lines := strings.Split(string(content), "\n")
 			for i, line := range lines {
-				// Exact pre-filter: both patterns embed the symbol literally
-				// (regexp.QuoteMeta), so a line without that text can match
-				// neither. Skipping the regexes on the other ~99% of lines is
-				// what makes the single pass pay — the two regex scans, not
-				// the read/split, dominate the walk.
-				if !strings.Contains(line, symbol) {
+				if !strings.Contains(line, symbol) || (identifiers != nil && !identifiers[i+1]) {
 					continue
 				}
-				lineNum := i + 1
-				// Call sites of the symbol → these are the Callers.
-				if callRe.MatchString(line) && isCallSite(line, symbol) {
-					result.Callers = append(result.Callers, FunctionRef{
-						Name: symbol,
-						File: rel,
-						Line: lineNum,
-					})
-				}
-				// The definition line → extract callees from it. Best-effort:
-				// the callback has only the line, not the function body.
-				if defRe.MatchString(line) && isDefinitionLine(line, symbol) {
-					for _, c := range extractCalleesFromLine(line, symbol) {
-						result.Callees = append(result.Callees, FunctionRef{
-							Name: c,
-							File: rel,
-							Line: lineNum,
-						})
+				if isDefinitionLine(line, symbol) {
+					var calls []string
+					if strings.Contains(line, "{") {
+						calls = extractCalleesFromBody(lines, i+1, symbol)
+					} else {
+						calls = extractCalleesFromLine(line, symbol)
 					}
+					for _, name := range calls {
+						result.Callees = append(result.Callees, FunctionRef{name, rel, i + 1})
+					}
+				} else if callRe.MatchString(line) {
+					result.Callers = append(result.Callers, FunctionRef{symbol, rel, i + 1})
 				}
 			}
 			return nil
@@ -216,21 +135,58 @@ func (e *Executor) callGraphWithText(ctx context.Context, searchRoot, relPrefix,
 		return nil, err
 	}
 
-	// Deduplicate results
+	result.Method = referenceMethod(hasAST, hasText)
 	result.Callers = dedupeFunctionRefs(result.Callers)
 	result.Callees = dedupeFunctionRefs(result.Callees)
 
 	return result, nil
 }
 
-// findDefinitionLine returns the 1-based line number of the symbol's definition, or 0 if not found.
-func findDefinitionLine(lines []string, symbol string) int {
-	for i, line := range lines {
-		if isDefinitionLine(line, symbol) {
-			return i + 1
-		}
+// addGoCalls works without CGO or a module checkout. Match syntax, not
+// types: methods with the same name on different receivers are candidates.
+func (r *CallGraphResult) addGoCalls(rel string, content []byte) bool {
+	set := token.NewFileSet()
+	file, err := parser.ParseFile(set, rel, content, parser.SkipObjectResolution)
+	if err != nil {
+		return false
 	}
-	return 0
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		inTarget := ok && fn.Name.Name == r.Symbol
+		ast.Inspect(decl, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			id := goCallName(call.Fun)
+			if id == nil {
+				return true
+			}
+			// Ignore //line directives: the user opens the physical file.
+			ref := FunctionRef{id.Name, rel, set.PositionFor(id.Pos(), false).Line}
+			if id.Name == r.Symbol {
+				r.Callers = append(r.Callers, ref)
+			} else if inTarget && !builtinOrKeywordNames[id.Name] {
+				r.Callees = append(r.Callees, ref)
+			}
+			return true
+		})
+	}
+	return true
+}
+
+func goCallName(expr ast.Expr) *ast.Ident {
+	switch f := ast.Unparen(expr).(type) {
+	case *ast.Ident:
+		return f
+	case *ast.SelectorExpr:
+		return f.Sel
+	case *ast.IndexExpr:
+		return goCallName(f.X)
+	case *ast.IndexListExpr:
+		return goCallName(f.X)
+	}
+	return nil
 }
 
 // extractCalleesFromBody finds function calls within the function body starting at defLine.
@@ -258,7 +214,7 @@ func extractCalleesFromBody(lines []string, defLine int, symbol string) []string
 		}
 		if bodyStart > 0 && braceDepth == 0 {
 			// Found the closing brace.
-			return extractCallsFromLines(lines, bodyStart, i, symbol)
+			return extractCallsFromLines(lines, bodyStart, i+1, symbol)
 		}
 	}
 	// If we didn't find a closing brace, scan to end of file.

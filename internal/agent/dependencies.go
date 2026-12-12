@@ -38,9 +38,12 @@ func (r *DependencyResult) computeImpact() {
 // DependencyAnalysis analyzes the impact of changing a symbol.
 // Uses tree-sitter for supported languages, falls back to text search.
 // It powers the call_graph tool's "impact" direction: dependents (all
-// references, not just call sites), transitive blast radius, and a risk
-// score/recommendation.
+// references, not just call sites), mentions of their paths, and a risk estimate.
 func (e *Executor) DependencyAnalysis(ctx context.Context, symbol, subpath string) (string, error) {
+	return e.dependencyAnalysis(ctx, symbol, subpath, "")
+}
+
+func (e *Executor) dependencyAnalysis(ctx context.Context, symbol, subpath, glob string) (string, error) {
 	if symbol == "" {
 		return "", fmt.Errorf("symbol is required")
 	}
@@ -54,74 +57,32 @@ func (e *Executor) DependencyAnalysis(ctx context.Context, symbol, subpath strin
 	// partial impact analysis is flagged rather than presented as complete.
 	skips := &walkSkips{}
 
-	// Use AST fallback pattern: try AST first, then text search
-	fallback := &ASTFallback[*DependencyResult]{
-		ASTFunc: func() (*DependencyResult, error) {
-			return e.dependencyAnalysisWithAST(ctx, searchRoot, relPrefix, symbol, skips)
-		},
-		TextFunc: func() (*DependencyResult, error) {
-			return e.dependencyAnalysisWithText(ctx, searchRoot, relPrefix, symbol, skips)
-		},
-		HasResult: func(r *DependencyResult) bool {
-			return r != nil && len(r.DirectDependents) > 0
-		},
-	}
-
-	result, err := fallback.Run()
+	result := &DependencyResult{Symbol: symbol}
+	var hasAST, hasText bool
+	err = e.walkSymbolReferences(ctx, searchRoot, relPrefix, glob, symbol, skips,
+		func(filePath string, _ []treesitter.Reference, ast bool) error {
+			hasAST = hasAST || ast
+			hasText = hasText || !ast
+			result.DirectDependents = append(result.DirectDependents, filePath)
+			return nil
+		})
 	if err != nil {
 		return "", err
+	}
+	result.Method = referenceMethod(hasAST, hasText)
+	var partial bool
+	result.IndirectDependents, partial, err = e.findIndirectDependents(ctx, result.DirectDependents, subpath, glob)
+	if err != nil {
+		return "", err
+	}
+	result.computeImpact()
+	if partial {
+		result.Recommendation = "… truncated (path mentions incomplete; narrow path/glob before estimating impact)"
 	}
 	return formatDependencyResult(result) + skips.footer(), nil
 }
 
-func (e *Executor) dependencyAnalysisWithAST(ctx context.Context, searchRoot, relPrefix, symbol string, skips *walkSkips) (*DependencyResult, error) {
-	result := &DependencyResult{Symbol: symbol, Method: "ast"}
-
-	err := e.walkSymbolReferences(ctx, searchRoot, relPrefix, "", symbol, skips,
-		func(filePath string, refs []treesitter.Reference, content []byte) error {
-			result.DirectDependents = append(result.DirectDependents, filePath)
-			return nil
-		})
-
-	if err != nil {
-		return nil, err
-	}
-
-	// Find indirect dependents
-	result.IndirectDependents = e.findIndirectDependents(ctx, result.DirectDependents)
-
-	result.computeImpact()
-
-	return result, nil
-}
-
-func (e *Executor) dependencyAnalysisWithText(ctx context.Context, searchRoot, relPrefix, symbol string, skips *walkSkips) (*DependencyResult, error) {
-	result := &DependencyResult{Symbol: symbol, Method: "text"}
-
-	// Use shared text-based search helper
-	pattern := `\b` + regexp.QuoteMeta(symbol) + `\b`
-	seenFiles := make(map[string]bool)
-	err := e.walkSymbolReferencesText(ctx, searchRoot, relPrefix, "", pattern, skips,
-		func(filePath string, lineNum int, line string) error {
-			if !seenFiles[filePath] {
-				seenFiles[filePath] = true
-				result.DirectDependents = append(result.DirectDependents, filePath)
-			}
-			return nil
-		})
-	if err != nil {
-		return nil, err
-	}
-
-	// Find indirect dependents
-	result.IndirectDependents = e.findIndirectDependents(ctx, result.DirectDependents)
-
-	result.computeImpact()
-
-	return result, nil
-}
-
-func (e *Executor) findIndirectDependents(ctx context.Context, directDependents []string) []string {
+func (e *Executor) findIndirectDependents(ctx context.Context, directDependents []string, subpath, glob string) ([]string, bool, error) {
 	// One alternation over every direct dependent, searched once through the
 	// structured API. The previous per-dependent loop parsed SearchCode's
 	// context-free output as "path:line:content", but that mode returns the
@@ -135,11 +96,12 @@ func (e *Executor) findIndirectDependents(ctx context.Context, directDependents 
 		quoted = append(quoted, regexp.QuoteMeta(dep))
 	}
 	if len(quoted) == 0 {
-		return nil
+		return nil, false, nil
 	}
-	matches, _, err := e.SearchCodeMatches(ctx, "(?:"+strings.Join(quoted, "|")+")", "", "", false)
+	pattern := "(?:" + strings.Join(quoted, "|") + ")"
+	matches, partial, err := e.searchCodeMatches(ctx, pattern, subpath, glob, false, true)
 	if err != nil {
-		return nil
+		return nil, false, err
 	}
 
 	direct := make(map[string]bool, len(directDependents))
@@ -162,7 +124,7 @@ func (e *Executor) findIndirectDependents(ctx context.Context, directDependents 
 	}
 	slices.Sort(result)
 
-	return result
+	return result, partial, nil
 }
 
 func formatDependencyResult(result *DependencyResult) string {
@@ -175,7 +137,7 @@ func formatDependencyResult(result *DependencyResult) string {
 		fmt.Fprintf(&b, "  - %s\n", dep)
 	}
 
-	fmt.Fprintf(&b, "\nIndirect dependents: %d\n", len(result.IndirectDependents))
+	fmt.Fprintf(&b, "\nIndirect dependents: %d (path mentions only, not resolved imports)\n", len(result.IndirectDependents))
 	for _, dep := range result.IndirectDependents {
 		fmt.Fprintf(&b, "  - %s\n", dep)
 	}

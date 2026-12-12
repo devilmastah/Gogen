@@ -1,10 +1,14 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 
 	"gogen/internal/treesitter"
@@ -23,8 +27,7 @@ var ErrNoResults = errors.New("no results found in AST or text search")
 
 // ASTFallback is a generic helper that tries AST-based search first,
 // then falls back to text-based search if AST returns no results.
-// This eliminates code duplication across rename, call_graph, impact
-// analysis, and find_symbol.
+// Use only for whole-query fallback, not for mixed-language references.
 type ASTFallback[T any] struct {
 	ASTFunc   func() (T, error) // AST-based search function
 	TextFunc  func() (T, error) // Text-based fallback function
@@ -78,51 +81,96 @@ func (e *Executor) walkReadableFiles(ctx context.Context, searchRoot, relPrefix,
 	})
 }
 
-// walkSymbolReferences is a shared helper that walks the filesystem, finds symbol references
-// using tree-sitter AST when available, and calls the visitor for each file with references.
-// This eliminates code duplication across find_symbol and call_graph.
+// walkSymbolReferences is for read-only navigation, not rename. Decide how
+// to search each file independently so a hit in one language cannot hide
+// references in another. Don't turn a successful parse with zero hits into
+// unrestricted text search: it would reintroduce comments and literals.
 func (e *Executor) walkSymbolReferences(ctx context.Context, searchRoot, relPrefix, glob, symbol string, skips *walkSkips,
-	visitor func(filePath string, refs []treesitter.Reference, content []byte) error) error {
-
-	if !treesitter.Enabled() {
-		return nil
+	visitor func(rel string, refs []treesitter.Reference, ast bool) error) error {
+	needle := []byte(symbol)
+	word, err := regexp.Compile(`\b` + regexp.QuoteMeta(symbol) + `\b`)
+	if err != nil {
+		return err
 	}
-
-	return e.walkReadableFiles(ctx, searchRoot, relPrefix, glob, skips, true, func(path, rel string, content []byte) error {
-		refs, err := treesitter.FindSymbolReferences(path, content, symbol)
-		if err != nil {
+	return e.walkReadableFiles(ctx, searchRoot, relPrefix, glob, skips, false, func(path, rel string, content []byte) error {
+		if !bytes.Contains(content, needle) {
 			return nil
+		}
+		if treesitter.ReferenceSearchSupported(path) {
+			if refs, err := treesitter.FindSymbolReferences(path, content, symbol); err == nil {
+				// Java's identifier query omits type_identifier. It also drives
+				// rename, so only supplement it here, in read-only navigation.
+				if strings.EqualFold(filepath.Ext(path), ".java") && bytes.Count(content, needle) > len(refs) {
+					if tokens := supplementJavaReferences(content, needle, refs); len(tokens) > len(refs) {
+						return visitor(rel, tokens, false)
+					}
+				}
+				if len(refs) > 0 {
+					return visitor(rel, refs, true)
+				}
+				return nil
+			}
+		}
+		var refs []treesitter.Reference
+		n := 0
+		for line := range bytes.Lines(content) {
+			n++
+			if bytes.Contains(line, needle) && word.Match(line) {
+				refs = append(refs, treesitter.Reference{Line: n, Text: string(bytes.TrimSpace(line))})
+				if len(refs) == searchMaxMatches {
+					break
+				}
+			}
 		}
 		if len(refs) == 0 {
 			return nil
 		}
-
-		// Call the visitor with the file path and references
-		return visitor(rel, refs, content)
+		return visitor(rel, refs, false)
 	})
 }
 
-// walkSymbolReferencesText is a shared helper for text-based symbol search.
-// It walks the filesystem and finds symbol references using regex patterns.
-// The pattern parameter should be a pre-compiled regex pattern (callers use regexp.QuoteMeta).
-func (e *Executor) walkSymbolReferencesText(ctx context.Context, searchRoot, relPrefix, glob, pattern string, skips *walkSkips,
-	visitor func(filePath string, lineNum int, line string) error) error {
+// Consume comments, text blocks and quoted literals before identifier runs.
+// Only the last alternative captures a possible identifier.
+var javaToken = regexp.MustCompile(`(?s)//[^\r\n]*|/\*.*?(?:\*/|\z)|` +
+	`"""(?:\\.|[^\\])*?"""|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|` +
+	`([\pL\p{Nl}\p{Sc}\p{Pc}\p{Mn}\p{Mc}\p{Nd}\p{Cf}]+)`)
 
-	re, err := compileSearchPattern(pattern, false)
-	if err != nil {
-		return err
-	}
-
-	return e.walkReadableFiles(ctx, searchRoot, relPrefix, glob, skips, false, func(path, rel string, content []byte) error {
-		lines := strings.Split(string(content), "\n")
-		for i, line := range lines {
-			if re.MatchString(line) {
-				if err := visitor(rel, i+1, line); err != nil {
-					return err
-				}
-			}
+// Keep every AST span, adding only missing tokens. The caller labels a
+// supplemented file as text because not every hit is syntax-confirmed.
+func supplementJavaReferences(content, needle []byte, refs []treesitter.Reference) []treesitter.Reference {
+	ast := refs
+	line, lineStart := 1, 0
+	for pos := 0; pos < len(content) && len(refs) < searchMaxMatches; {
+		loc := javaToken.FindSubmatchIndex(content[pos:])
+		if loc == nil {
+			break
 		}
+		start := pos + loc[0]
+		pos += loc[1]
+		if loc[2] < 0 || !bytes.Equal(content[start:pos], needle) {
+			continue
+		}
+		for len(ast) > 0 && ast[0].Start < start {
+			ast = ast[1:]
+		}
+		if len(ast) > 0 && ast[0].Start == start {
+			continue
+		}
+		line += bytes.Count(content[lineStart:start], []byte{'\n'})
+		lineStart += bytes.LastIndexByte(content[lineStart:start], '\n') + 1
+		text, _, _ := bytes.Cut(content[lineStart:], []byte{'\n'})
+		refs = append(refs, treesitter.Reference{Line: line, Start: start, End: pos, Text: string(bytes.TrimSpace(text))})
+	}
+	slices.SortFunc(refs, func(a, b treesitter.Reference) int { return a.Start - b.Start })
+	return refs
+}
 
-		return nil
-	})
+func referenceMethod(ast, text bool) string {
+	if ast && text {
+		return "AST + text"
+	}
+	if ast {
+		return "AST"
+	}
+	return "text"
 }

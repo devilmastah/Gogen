@@ -212,12 +212,13 @@ var builtinToolDefs = []ToolDef{
 		PlanAllowed: true,
 	},
 	{
-		Definition: toolDef("search_code", "Search codebase (regex or literal, case-sensitive by default; set ignore_case to match any casing); returns file:line:content.",
+		Definition: toolDef("search_code", "Search locally. Default: exact text or regex, case-sensitive. Unknown symbol? mode=keywords ranks up to 12 files by shared words in nearby lines and identifiers, ignoring case. No embeddings.",
 			toolSchema(map[string]any{
-				"pattern":       toolProp("string", "Regex or literal"),
+				"mode":          toolPropEnum("string", []string{"text", "keywords"}, "Default text; keywords for discovery"),
+				"pattern":       toolProp("string", "Regex or literal, or a few concrete words in keywords mode"),
 				"path":          toolProp("string", "Subdirectory (required for hidden dirs)"),
 				"glob":          toolProp("string", "Glob filter (e.g. *.go)"),
-				"context_lines": toolProp("integer", "Context lines before/after each match"),
+				"context_lines": toolProp("integer", "Text mode only: lines before/after each match"),
 				"ignore_case":   toolProp("boolean", "Case-insensitive matching (default false)"),
 			}, "pattern")),
 		Handler:     handleSearchCode,
@@ -225,7 +226,7 @@ var builtinToolDefs = []ToolDef{
 		PlanAllowed: true,
 	},
 	{
-		Definition: toolDef("find_symbol", "Locate symbols: kind=def (definition) or refs (references).",
+		Definition: toolDef("find_symbol", "Known identifier: kind=def for definitions (use a method name for implementation candidates), refs for uses. Check receiver and signature before assuming a match.",
 			toolSchema(map[string]any{
 				"kind":   toolPropEnum("string", []string{"def", "refs"}, ""),
 				"symbol": toolProp("string", "Symbol name"),
@@ -344,7 +345,7 @@ var builtinToolDefs = []ToolDef{
 		MutatesFS: true,
 	},
 	{
-		Definition: toolDef("call_graph", "Call relationships for a symbol.",
+		Definition: toolDef("call_graph", "Trace calls by name, or use direction=impact before a rename. Candidates, not type-resolved; indirect dependents are path mentions.",
 			toolSchema(map[string]any{
 				"symbol":    toolProp("string", "Symbol"),
 				"path":      toolProp("string", "Subdirectory"),

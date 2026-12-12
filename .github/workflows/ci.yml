@@ -67,6 +67,8 @@ jobs:
         run: go tool govulncheck ./...
       - name: Build without CGO
         run: CGO_ENABLED=0 go build -o gogen-nocgo .
+      - name: Test retrieval without CGO on Linux
+        run: CGO_ENABLED=0 go test -mod=readonly ./internal/agent -run '^Test(Retrieval|CallGraph|FindDefinition|FindReferences|FindIndirectDependents)'
       - name: Build linux/arm64
         run: CC=aarch64-linux-gnu-gcc GOOS=linux GOARCH=arm64 go build -o gogen-linux-arm64 -ldflags="-s -w" .
       - uses: actions/setup-node@v4

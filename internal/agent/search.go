@@ -68,6 +68,10 @@ func shouldSkipSearchEntry(name string, isDir bool) bool {
 // / a (?i)-prefixed regex), the same semantics SearchCode uses.
 // truncated is true when the result set hit search caps.
 func (e *Executor) SearchCodeMatches(ctx context.Context, pattern, subpath, glob string, ignoreCase bool) (matches []SearchMatch, truncated bool, err error) {
+	return e.searchCodeMatches(ctx, pattern, subpath, glob, ignoreCase, false)
+}
+
+func (e *Executor) searchCodeMatches(ctx context.Context, pattern, subpath, glob string, ignoreCase, workspaceGlob bool) (matches []SearchMatch, truncated bool, err error) {
 	if err := validateSearchArgs(pattern, glob); err != nil {
 		return nil, false, err
 	}
@@ -80,6 +84,11 @@ func (e *Executor) SearchCodeMatches(ctx context.Context, pattern, subpath, glob
 	searchRoot, relPrefix, glob, err := e.resolveSearchScope(subpath, glob)
 	if err != nil {
 		return nil, false, err
+	}
+	// rg applies --glob relative to searchRoot. Impact needs the direct
+	// reference walker's workspace-relative filter before any search caps.
+	if workspaceGlob && glob != "" {
+		return e.searchWithGoMatches(ctx, searchRoot, relPrefix, pattern, glob, ignoreCase, nil)
 	}
 	// Structured results for the UI: skipped subtrees are not surfaced here
 	// (nil skips); SearchCode carries the footer for the model.
