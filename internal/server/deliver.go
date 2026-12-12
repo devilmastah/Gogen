@@ -443,11 +443,11 @@ func (rt *sessionRuntime) deliverLoop() {
 		item, _ := rt.pendingDeliver.Peek()
 		rt.deliverMu.Unlock()
 
-		if rt.evicted.Load() {
+		if rt.evicted.Load() || rt.retiring.Load() {
 			rt.deliverMu.Lock()
 			rt.dropDeliveredLocked(1)
 			rt.deliverMu.Unlock()
-			continue // dropped: the runtime left the registry mid-queue
+			continue // dropped: the runtime left (or is leaving) the registry mid-queue
 		}
 		// Capture the release signal BEFORE probing the lock
 		// (capture-then-check): a holder that frees the lock between this
@@ -469,7 +469,7 @@ func (rt *sessionRuntime) deliverLoop() {
 		// acquire; closeRuntime/delete evict without the lock). Starting a
 		// turn on an evicted runtime would stream into the void and
 		// persist a message nobody sees — drop it (at-most-once).
-		if rt.evicted.Load() {
+		if rt.evicted.Load() || rt.retiring.Load() {
 			rt.deliverMu.Lock()
 			rt.dropDeliveredLocked(1)
 			rt.deliverMu.Unlock()
@@ -512,6 +512,12 @@ func (rt *sessionRuntime) deliverLoop() {
 		item = batch[0]
 		text, images := steerq.Join(batch)
 		rt.dropDeliveredLocked(len(batch))
+		if item.Kind == steerq.User {
+			// Recorded with the pop, so a foreground runner that is deciding
+			// whether its run is over cannot read "queue empty" as "no user
+			// turn in flight" (see sessionRuntime.userDeliveries).
+			rt.userDeliveries.Add(1)
+		}
 		rt.deliverMu.Unlock()
 		// USER items left the queue to run: every attached client must see
 		// the queue state converge (the sending tab's optimistic queued
@@ -571,4 +577,20 @@ func (rt *sessionRuntime) hasPendingDeliveries() bool {
 	rt.deliverMu.Lock()
 	defer rt.deliverMu.Unlock()
 	return rt.pendingDeliver.Len() > 0
+}
+
+// hasQueuedUserTurn reports whether the USER has a steering message waiting in
+// the delivery queue (typed into the session while a turn ran). A foreground
+// subagent runner consults it before it unregisters the child: a queued user
+// message still owes the user a turn, and evicting the runtime would discard
+// it. System deliveries are deliberately not counted — they are machine
+// bookkeeping whose loss is documented as at-most-once, while the user's typed
+// text must never be dropped.
+func (rt *sessionRuntime) hasQueuedUserTurn() bool {
+	if rt == nil {
+		return false
+	}
+	rt.deliverMu.Lock()
+	defer rt.deliverMu.Unlock()
+	return rt.pendingDeliver != nil && rt.pendingDeliver.Count(steerq.User) > 0
 }

@@ -75,7 +75,7 @@ func NewWithWorkspace(a *agent.Agent, cfg *config.Config, ws *server.Workspace) 
 	if a != nil && cfg != nil && cfg.SubagentEnabled() {
 		t.spawner = newTUISubagentSpawner(cfg, ws)
 		if ws != nil {
-			ws.SubagentSpawner = t.spawner
+			ws.SetSubagentSpawner(t.spawner)
 		}
 		a.SetSubagentSpawner(t.spawner)
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"gogen/internal/agent"
@@ -177,7 +178,7 @@ func (sp *subagentSpawner) Spawn(ctx context.Context, parent *agent.Agent, job, 
 		SubagentParent: parent.SessionID,
 	})
 
-	report, err := sp.runChildTurn(ctx, childRt, agent.FormatSubagentJob(rawJob))
+	report, redirected, err := sp.runForegroundTurn(ctx, childRt, agent.FormatSubagentJob(rawJob))
 	// Every foreground return is bounded by the documented subagent-report
 	// cap. The generic tool-result cap may be lower, but must never be the
 	// only guard for a subagent report.
@@ -186,7 +187,162 @@ func (sp *subagentSpawner) Spawn(ctx context.Context, parent *agent.Agent, job, 
 	if err != nil {
 		return report, fmt.Errorf("subagent %s: %w", childID, err)
 	}
+	if redirected {
+		return redirectedRunNote + report, nil
+	}
 	return report, nil
+}
+
+// redirectedRunNote prefixes a foreground child's result when a queued user
+// message (typed into the child's pane while it ran — with Send now, or after
+// the turn) took the run over: the answer that follows is the answer to the
+// user's message, not necessarily the answer to the spawned job, and the parent
+// model must not read it as a plain completion of its own task.
+const redirectedRunNote = "Note: a queued user message took this subagent's run over; " +
+	"the answer below is the final result of the extended run, not necessarily the completion of the spawned job.\n\n"
+
+// foregroundQuietPoll bounds how often a foreground child runner re-probes a
+// redirected child for the end of its queued turns. The probe holds the turn
+// lock, so it cannot miss a queued turn that is starting; the interval only
+// decides how quickly the runner notices that the last one ended.
+const foregroundQuietPoll = 20 * time.Millisecond
+
+// runForegroundTurn runs one blocking child turn and follows a run that a
+// queued user message took over.
+//
+// A foreground child is unregistered as soon as its turn returns (it is not a
+// continuable background child), so a message the user typed into the child's
+// pane must be finished BEFORE that: evicting the runtime with the message
+// still queued silently drops it, and a Send now makes the child's turn yield
+// at a round boundary (agent.TurnYielded) — which the lifecycle reports as
+// subagents.ErrYielded, NOT as a completion. Handing that sentinel to the
+// parent made steering a foreground child read as a failed `subagent` call
+// ("turn yielded to a queued message") even though the child was alive and had
+// more work to do.
+//
+// redirected reports that the returned report is the queued run's final
+// answer; the caller prefixes it (redirectedRunNote) so the parent model knows
+// the result is the user's redirect, not its job's completion.
+func (sp *subagentSpawner) runForegroundTurn(ctx context.Context, rt *sessionRuntime, prompt string) (report string, redirected bool, err error) {
+	// Snapshot the pop counter BEFORE the turn: a user delivery the worker pops
+	// while the run is in flight leaves the queue immediately, so the queue
+	// alone cannot tell "the run was extended" from "nothing is pending".
+	userTurns := rt.userDeliveries.Load()
+	report, err = sp.runChildTurn(ctx, rt, prompt)
+	steered := errors.Is(err, subagents.ErrYielded)
+	if err != nil && !steered {
+		// The run is over (cancelled, evicted, provider failure): a queued
+		// message must not start a turn on the runtime the caller is about to
+		// unregister — nobody would receive its output.
+		stopChildRun(rt)
+		return report, false, err
+	}
+	if !steered && !rt.hasQueuedUserTurn() && rt.userDeliveries.Load() == userTurns {
+		return report, false, nil
+	}
+	// A queued user message extended this run (Send now yielded the turn, or
+	// the message is still waiting/running): follow it to its end before the
+	// runtime is unregistered, or the message is dropped with the eviction.
+	//
+	// Hold the runtime for the rest of the run: the turn-end orphan check would
+	// otherwise evict an unwatched child between the queued turns (the hold is
+	// exactly the background-child exemption). It stays held until the caller
+	// unregisters the runtime, so an orphan eviction cannot land between the
+	// quiet probe and the outcome flush (which would persist the child without
+	// its final outcome and let the sidebar read it as interrupted).
+	rt.held.Store(true)
+	if waitErr := sp.waitChildRunQuiet(ctx, rt); waitErr != nil {
+		return "", true, waitErr
+	}
+	// The queued turns are the run's newest work, so their answer is the run's
+	// answer — a yielded turn returns no output at all (the model never
+	// finished the round it was stopped before).
+	return lastAssistantReport(rt.agent), true, nil
+}
+
+// waitChildRunQuiet blocks until the child has finished the turns a queued
+// message started: no turn running, an empty delivery queue, and no delivery
+// worker mid-handoff. The probe runs under the turn lock (see
+// sessionRuntime.childRunQuiet), so a queued turn that is starting cannot be
+// mistaken for a finished run.
+//
+// ctx cancellation stops the child's in-flight turn and reports the context
+// error, exactly like a cancelled foreground turn: nothing may outlive the tool
+// call that owns it.
+func (sp *subagentSpawner) waitChildRunQuiet(ctx context.Context, rt *sessionRuntime) error {
+	ticker := time.NewTicker(foregroundQuietPoll)
+	defer ticker.Stop()
+	for {
+		if rt.evicted.Load() {
+			return fmt.Errorf("the subagent session was closed before its queued message finished")
+		}
+		if rt.childRunQuiet() {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			stopChildRun(rt)
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+// stopChildRun aborts the child's redirected run when the parent tool call went
+// away. The runtime is marked RETIRING first (the delivery worker re-checks that
+// flag after it wins the turn lock, so no queued turn can start behind the
+// cancel; evicted is the wrong claim here — it would make the orphan sweep
+// delete the child's session before the outcome is flushed), then the turn lock
+// is drained: drainTurnLock's per-slice cancelInFlight stops a turn that is
+// already running, and the lock wait covers the worker's pop→start handoff — a
+// single cancelInFlight can land BEFORE the next turn registered its cancel
+// handle, leaving it running with the server-owned context foreground
+// deliveries use.
+func stopChildRun(rt *sessionRuntime) {
+	if rt.evicted.Load() || rt.retiring.Swap(true) {
+		// Already claimed (evicted, or retiring): whoever claimed it owns the
+		// drain.
+		return
+	}
+	rt.drainTurnLock(wsStreamDrainWait)
+}
+
+// childRunQuiet reports whether the child's redirected run is over: no turn
+// running, an empty delivery queue, and no delivery worker mid-handoff.
+//
+// The probe holds turnMu — the lock the delivery worker must win to start the
+// next queued turn — and re-checks the queue under it, so the worker's
+// pop→start handoff reads as busy (the lock is held, or the queue is empty but
+// the worker is still finishing). That is the same handoff window Release and
+// drainTurnLock exist for.
+func (rt *sessionRuntime) childRunQuiet() bool {
+	if !rt.turnMu.TryLock() {
+		return false
+	}
+	defer rt.releaseTurn()
+	if active, _ := rt.turnState(); active {
+		return false
+	}
+	return !rt.hasPendingDeliveries() && !rt.deliverWorker.Load()
+}
+
+// lastAssistantReport returns the child's most recent non-empty assistant
+// message — the final answer of the run that took over after a yield (the
+// yielded turn itself ends on an empty message when it stopped on a tool call).
+func lastAssistantReport(a *agent.Agent) string {
+	if a == nil {
+		return ""
+	}
+	msgs := a.SnapshotMessages()
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role != "assistant" {
+			continue
+		}
+		if strings.TrimSpace(msgs[i].Content) != "" {
+			return msgs[i].Content
+		}
+	}
+	return ""
 }
 
 // sweepOrphanedChild removes the child's saved file when a concurrent

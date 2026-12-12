@@ -461,17 +461,33 @@ func (s *Server) waitPersistsWithin(d time.Duration) bool {
 	}
 }
 
-// effectiveConfig returns the config snapshot used for persistence: the
+// effectiveConfig returns the workspace's persistence snapshot (see
+// Workspace.EffectiveConfig). Kept as a server-side entry point because the
+// web handlers and their tests read it through the server; the logic and the
+// lock live on the workspace so the TUI host persists the same overlay.
+func (s *Server) effectiveConfig() *config.Config {
+	if s == nil || s.config == nil || s.ws == nil {
+		return nil
+	}
+	return s.ws.EffectiveConfig()
+}
+
+// EffectiveConfig returns the config snapshot used for persistence: the
 // startup config with every live-mutable value overlaid (feature flags,
 // registered provider list, runtime overlay incl. restart-staged settings).
 // A later single-field persist must never revert an earlier live change.
-// Returns nil when the server has no startup config (tests).
-func (s *Server) effectiveConfig() *config.Config {
-	if s == nil || s.config == nil {
+// Returns nil when the workspace has no startup config (tests).
+//
+// It lives on the Workspace — not the HTTP server — because both hosts share
+// one config file: the TUI's settings panel and /save-config persist through
+// the same overlay, so a save from either frontend cannot drop the other's
+// live values.
+func (ws *Workspace) EffectiveConfig() *config.Config {
+	if ws == nil || ws.Config == nil {
 		return nil
 	}
-	out := *s.config
-	r := s.ws.GetRuntimeConfig()
+	out := *ws.Config
+	r := ws.GetRuntimeConfig()
 	// Live-adjustable fields: the runtime overlay wins (it is seeded from
 	// the startup config, so unchanged fields persist their original
 	// values). Every overlay field is a registry entry — a new field
@@ -480,16 +496,16 @@ func (s *Server) effectiveConfig() *config.Config {
 		f.set(&out, f.get(&r))
 	}
 	// Feature flags + provider list live in their own workspace stores.
-	out.Board = onOff(s.ws.GetBoardEnabled())
-	out.Subagent = onOff(s.ws.GetSubagentEnabled())
-	out.Skills = onOff(s.ws.GetSkillsEnabled())
-	out.Terminal = onOff(s.ws.GetTerminalEnabled())
-	out.CodeIndex = onOff(s.ws.GetCodeIndexEnabled())
-	out.ReviewAgent = onOff(s.ws.GetReviewAgentEnabled())
-	out.Automations = onOff(s.ws.GetAutomationsEnabled())
-	out.SubagentMaxDepth = s.ws.GetSubagentMaxDepth()
-	out.SubagentMaxConcurrent = s.ws.GetSubagentMaxConcurrent()
-	out.OpenAIProviders = s.ws.GetOpenAIProviders()
+	out.Board = onOff(ws.GetBoardEnabled())
+	out.Subagent = onOff(ws.GetSubagentEnabled())
+	out.Skills = onOff(ws.GetSkillsEnabled())
+	out.Terminal = onOff(ws.GetTerminalEnabled())
+	out.CodeIndex = onOff(ws.GetCodeIndexEnabled())
+	out.ReviewAgent = onOff(ws.GetReviewAgentEnabled())
+	out.Automations = onOff(ws.GetAutomationsEnabled())
+	out.SubagentMaxDepth = ws.GetSubagentMaxDepth()
+	out.SubagentMaxConcurrent = ws.GetSubagentMaxConcurrent()
+	out.OpenAIProviders = ws.GetOpenAIProviders()
 	return &out
 }
 
@@ -560,16 +576,19 @@ func (s *Server) providerEntries() []ProviderEntry {
 		Name:      "default",
 		BaseURL:   r.OpenAIURL,
 		Model:     r.OpenAIModel,
+		API:       r.OpenAIAPI,
 		APIKeySet: r.OpenAIKey != "",
 	}
 	out = append(out, def)
 	for _, p := range s.ws.GetOpenAIProviders() {
 		out = append(out, ProviderEntry{
-			Name:      p.Name,
-			BaseURL:   p.BaseURL,
-			Model:     p.Model,
-			APIKeySet: p.APIKey != "",
-			Deletable: true,
+			Name:           p.Name,
+			BaseURL:        p.BaseURL,
+			Model:          p.Model,
+			API:            p.API,
+			ModelOverrides: p.ModelOverrides,
+			APIKeySet:      p.APIKey != "",
+			Deletable:      true,
 		})
 	}
 	return out
@@ -585,45 +604,14 @@ func (s *Server) configFilePath() string {
 	return projectfile.DefaultSavePath(s.ws.GetWorkingDir())
 }
 
-// persistConfig writes the effective config so a live toggle survives a
-// restart. Project mode writes .gogen/gogen.conf; global mode writes the
-// global config file. The write is best-effort (log on failure) — the live
-// toggle is already applied to the running process.
-//
-// Secrets (openai_api_key, MCP server env) are preserved when the EXISTING
-// file already contains them: the toggle rewrite must never drop a key the
-// user stored in the file (IncludeSecrets=false would rewrite the file
-// without it). Keys that only ever came from the environment stay out of
-// the file, exactly as before.
+// persistConfig writes the effective config with the normal secret policy
+// (see Workspace.PersistConfig). Server-side entry point; the logic and the
+// write lock live on the workspace so the TUI host shares them.
 func (s *Server) persistConfig(cfg *config.Config) {
-	// One writer at a time: each write is temp-file + rename, so two
-	// concurrent persists race on the target (a benign "no such file" on
-	// POSIX, ACCESS_DENIED on Windows).
-	s.persistMu.Lock()
-	defer s.persistMu.Unlock()
-	var err error
-	if s.ws.GlobalMode {
-		err = projectfile.SaveGlobalConfig(cfg, projectfile.WriteOptions{
-			IncludeSecrets: projectfile.ConfigFileHasSecrets(projectfile.GlobalConfigPath()),
-		})
-	} else {
-		path := projectfile.DefaultSavePath(s.ws.GetWorkingDir())
-		includeSecrets := projectfile.ConfigFileHasSecrets(path)
-		if !includeSecrets {
-			// The user's config may live in a .md front matter with no
-			// .gogen/gogen.conf yet: creating a key-less .conf here would
-			// shadow the .md's key (a .conf takes precedence on load).
-			if cfgPath, ok := projectfile.DiscoverConfigPath(s.ws.GetWorkingDir()); ok {
-				includeSecrets = projectfile.ConfigFileHasSecrets(cfgPath)
-			}
-		}
-		err = projectfile.SaveConfig(path, "", cfg, "", projectfile.WriteOptions{
-			IncludeSecrets: includeSecrets,
-		})
+	if s == nil {
+		return
 	}
-	if err != nil {
-		log.Printf("config save failed: %v", err)
-	}
+	s.ws.PersistConfig(cfg, false)
 }
 
 // persistConfigForced writes the effective config with secrets forced on.
@@ -633,20 +621,75 @@ func (s *Server) persistConfig(cfg *config.Config) {
 // came from the environment is also persisted on this write — accepted,
 // since the user just opted into storing provider keys.
 func (s *Server) persistConfigForced(cfg *config.Config) {
-	if s == nil || s.ws == nil || cfg == nil {
+	if s == nil {
 		return
 	}
-	// Serialized with persistConfig (see the persistMu comment).
-	s.persistMu.Lock()
-	defer s.persistMu.Unlock()
+	s.ws.PersistConfig(cfg, true)
+}
+
+// PersistConfig writes the config snapshot (normally EffectiveConfig's
+// result) so a live change survives a restart. Project mode writes
+// .gogen/gogen.conf; global mode writes the global config file. The write is
+// best-effort (log on failure) — the live change is already applied to the
+// running process.
+//
+// forceSecrets writes every secret (provider API keys, MCP server env) and
+// restricts the file to 0600. Without it, secrets (openai_api_key, MCP
+// server env) are preserved only when the EXISTING file already contains
+// them: a live rewrite must never drop a key the user stored in the file
+// (IncludeSecrets=false would rewrite the file without it). Keys that only
+// ever came from the environment stay out of the file, exactly as before.
+//
+// Host-independent on purpose: the TUI settings panel and /save-config write
+// through this method, so neither frontend can strip what the other stored.
+func (ws *Workspace) PersistConfig(cfg *config.Config, forceSecrets bool) {
+	if ws == nil || cfg == nil {
+		return
+	}
+	// One writer at a time: each write is temp-file + rename, so two
+	// concurrent persists race on the target (a benign "no such file" on
+	// POSIX, ACCESS_DENIED on Windows). See the persistMu lock note.
+	ws.persistMu.Lock()
+	defer ws.persistMu.Unlock()
+	includeSecrets := forceSecrets || ws.ConfigFileHasStoredSecrets()
 	var err error
-	if s.ws.GlobalMode {
-		err = projectfile.SaveGlobalConfig(cfg, projectfile.WriteOptions{IncludeSecrets: true})
+	if ws.GlobalMode {
+		err = projectfile.SaveGlobalConfig(cfg, projectfile.WriteOptions{
+			IncludeSecrets: includeSecrets,
+		})
 	} else {
-		path := projectfile.DefaultSavePath(s.ws.GetWorkingDir())
-		err = projectfile.SaveConfig(path, "", cfg, "", projectfile.WriteOptions{IncludeSecrets: true})
+		err = projectfile.SaveConfig(projectfile.DefaultSavePath(ws.GetWorkingDir()), "", cfg, "", projectfile.WriteOptions{
+			IncludeSecrets: includeSecrets,
+		})
 	}
 	if err != nil {
 		log.Printf("config save failed: %v", err)
 	}
+}
+
+// ConfigFileHasStoredSecrets reports whether the config file PersistConfig
+// would write already stores secrets (provider keys, MCP server env, the web
+// auth token). It is the secret-preservation decision shared by both hosts:
+// when true an unforced write keeps the stored keys, when false it omits them
+// so a key that only came from the environment is never copied to disk.
+//
+// The project-mode check also covers the .md front matter: the user's live
+// config may be a .gogen/gogen.md with no .gogen/gogen.conf yet, and creating
+// a key-less .conf would shadow the .md's key (a .conf takes precedence on
+// load).
+func (ws *Workspace) ConfigFileHasStoredSecrets() bool {
+	if ws == nil {
+		return false
+	}
+	if ws.GlobalMode {
+		return projectfile.ConfigFileHasSecrets(projectfile.GlobalConfigPath())
+	}
+	wd := ws.GetWorkingDir()
+	if projectfile.ConfigFileHasSecrets(projectfile.DefaultSavePath(wd)) {
+		return true
+	}
+	if cfgPath, ok := projectfile.DiscoverConfigPath(wd); ok {
+		return projectfile.ConfigFileHasSecrets(cfgPath)
+	}
+	return false
 }

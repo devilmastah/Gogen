@@ -438,11 +438,14 @@ func (sp *subagentSpawner) Fork(ctx context.Context, parent *agent.Agent, job st
 		SubagentParent: parent.SessionID,
 	})
 
-	report, err := sp.runChildTurn(ctx, childRt, job)
+	report, redirected, err := sp.runForegroundTurn(ctx, childRt, job)
 	report = agent.TruncateSubagentReport(report)
 	sp.finalizeForegroundChild(childRt, parentRt, label, report, err)
 	if err != nil {
 		return report, fmt.Errorf("subagent_fork %s: %w", newID, err)
+	}
+	if redirected {
+		return redirectedRunNote + report, nil
 	}
 	return report, nil
 }

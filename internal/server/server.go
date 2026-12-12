@@ -123,15 +123,6 @@ type Server struct {
 	loopbackBind bool
 	tlsCertFile  string
 	tlsKeyFile   string
-	// persistMu serializes config-file writes. Two handlers can persist at
-	// once (a feature toggle and a provider save, a runtime-config change and
-	// an MCP edit): each write is temp-file + rename, so concurrent runs race
-	// on the same target — harmless "no such file" on POSIX but a real
-	// ACCESS_DENIED on Windows when two renames target one open file. Leaf
-	// lock: only guards the file write, never held across another lock
-	// acquisition on the same object (the workspace lock it takes inside is
-	// always acquired in this order, and nothing takes them the other way).
-	persistMu sync.Mutex
 	// persistWg tracks the persist+broadcast goroutines the settings handlers
 	// launch off the read loop (see persistAndBroadcast). Nothing on the read
 	// path waits for them, so orderly teardown — the test drain in particular —
@@ -266,7 +257,19 @@ func NewServer(a *agent.Agent, cfg *config.Config) *Server {
 		bootstrapLimiter: newIPLimiter(1, 5),  // 1 bootstrap/sec/IP, burst 5
 	}
 	s.providerTestBuilder = func(op ProviderOpRequest, workingDir string) (llm.LLMProvider, error) {
-		return llm.NewOpenAIProvider(op.APIKey, op.Model, op.BaseURL, workingDir), nil
+		prov := llm.NewOpenAIProvider(op.APIKey, op.Model, op.BaseURL, workingDir)
+		// The test must exercise the dialect the form selected (a Responses
+		// model probed over chat completions reports a misleading failure).
+		if api := strings.TrimSpace(op.API); api != "" {
+			if _, ok := config.NormalizeProviderAPI(api); ok && !strings.EqualFold(api, config.ProviderAPIAuto) {
+				if err := prov.SetProfiles([]llm.ProviderProfile{{
+					Name: "default", BaseURL: op.BaseURL, APIKey: op.APIKey, Model: op.Model, API: api,
+				}}); err != nil {
+					return nil, err
+				}
+			}
+		}
+		return prov, nil
 	}
 	s.mcpTestFn = mcp.TestServer
 	// Browser-mode status display: the web server (not main) owns the
@@ -294,21 +297,13 @@ func NewServer(a *agent.Agent, cfg *config.Config) *Server {
 	// never installs the trigger). The trigger re-checks the review-agent
 	// feature flag on every fire, so the settings toggle is live.
 	s.installReviewAgent()
-	// The initial agent must read the WORKSPACE's single shared flag store
-	// (not the per-process values setup.go seeded from cfg) and use the
-	// WORKSPACE's single shared board manager — not the per-process manager
-	// setup.go created for it. Two managers over the same board directory
-	// would split the in-process serialization (claims/moves/NextID) between
-	// the first session and every later session + the web board tab.
-	// Re-pointing here also keeps the initial agent consistent when
-	// NewServer is fed an agent built outside newAgent (tests/embeds).
-	a.SetFeatureFlags(ws.FeatureFlags())
-	a.SetBoardManager(ws.GetBoardManager())
-	a.SetSkillsManager(ws.skillsManager)
-	a.SetCodeIndex(ws.CodeIndex())
-	a.SetCodeIndexConfig(ws.codeIndexConfig)
-	ws.SetCodeIndexWatchSync(a.SyncCodeIndexWatch)
-	a.SyncCodeIndexWatch()
+	// The initial agent was already pointed at the workspace's shared stores
+	// (feature flags, board manager, skills manager, code index + watch) by
+	// newWorkspaceFromAgent/adoptInitialAgent. That wiring is host-independent
+	// on purpose: the TUI embeds this same workspace core and used to keep its
+	// initial agent on private per-process values, so a live toggle changed
+	// only sessions opened afterwards. Only the web-only progress broadcast
+	// belongs here.
 	if ix := ws.CodeIndex(); ix != nil {
 		ix.SetProgress(func(p codeindex.Progress) {
 			// The callback already runs off the index lock, on one goroutine.
@@ -324,14 +319,14 @@ func NewServer(a *agent.Agent, cfg *config.Config) *Server {
 	// lifecycle, so the lifecycle is constructed around it (the host pointer
 	// is required up front).
 	spawner := newSubagentSpawner(s)
-	ws.SubagentSpawner = spawner
-	a.SetSubagentSpawner(ws.SubagentSpawner)
+	ws.SetSubagentSpawner(spawner)
+	a.SetSubagentSpawner(spawner)
 	// A session leaving the registry takes its continuable subagent
 	// children with it (cancel + release): a child whose parent is gone
 	// cannot deliver report/completion anyway. The EXPLICIT teardown paths
 	// (session_close, delete, shutdown) plus registry-cap eviction fire it.
 	s.registry.evictHook = func(id string) {
-		if sp, ok := ws.SubagentSpawner.(*subagentSpawner); ok {
+		if sp, ok := ws.GetSubagentSpawner().(*subagentSpawner); ok {
 			sp.CancelAll(id)
 		}
 	}
@@ -340,7 +335,7 @@ func NewServer(a *agent.Agent, cfg *config.Config) *Server {
 	// live background child. Agent.HasBackgroundWork covers shell jobs and
 	// terminals; this covers the children cancelAll would kill.
 	s.registry.bgWorkHook = func(id string) bool {
-		if sp, ok := ws.SubagentSpawner.(*subagentSpawner); ok {
+		if sp, ok := ws.GetSubagentSpawner().(*subagentSpawner); ok {
 			return sp.HasLiveChildren(id)
 		}
 		return false

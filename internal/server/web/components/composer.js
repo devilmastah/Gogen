@@ -44,6 +44,10 @@ const SLASH_COMMANDS = [
 ];
 let slashMatches = [];
 let slashIndex = 0;
+// Identity of the list currently rendered in the suggest box (command
+// names + the active index). The input handler runs per keystroke; when the
+// value changes nothing visible, the rendered list is left untouched.
+let lastSuggestIdentity = null;
 
 export function getSlashCommands() {
     return SLASH_COMMANDS;
@@ -57,6 +61,7 @@ export function hideSlashSuggest() {
     if (slashSuggest.childElementCount > 0) slashSuggest.innerHTML = '';
     slashMatches = [];
     slashIndex = 0;
+    lastSuggestIdentity = null;
 }
 
 function matchSlashCommands(value) {
@@ -74,6 +79,7 @@ function renderSlashSuggest() {
     }
     if (slashIndex >= slashMatches.length) slashIndex = 0;
     if (slashIndex < 0) slashIndex = slashMatches.length - 1;
+    lastSuggestIdentity = slashMatches.map((m) => m.name).join('|') + '#' + slashIndex;
     slashSuggest.innerHTML = '';
     slashMatches.forEach((cmd, i) => {
         const el = document.createElement('div');
@@ -95,8 +101,13 @@ function renderSlashSuggest() {
 }
 
 export function updateSlashSuggest() {
-    slashMatches = matchSlashCommands(inputArea.value);
+    const matches = matchSlashCommands(inputArea.value);
     slashIndex = 0;
+    const identity = matches.map((m) => m.name).join('|') + '#' + slashIndex;
+    // Nothing visible changed (the box already holds exactly this list):
+    // skip the teardown/recreate — the per-keystroke call is not rare.
+    if (identity === lastSuggestIdentity) return;
+    slashMatches = matches;
     renderSlashSuggest();
 }
 

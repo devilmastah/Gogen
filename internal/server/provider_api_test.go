@@ -361,3 +361,97 @@ func TestProviderListFromConfig(t *testing.T) {
 		t.Fatal("nil config should yield nil list")
 	}
 }
+
+// TestProviderSaveAPIAndOverridesViaWS pins the per-model API switcher's
+// persistence path: a named provider carries its pinned dialect and per-model
+// overrides through provider_save, the config push, and the saved file.
+func TestProviderSaveAPIAndOverridesViaWS(t *testing.T) {
+	dir := t.TempDir()
+	stub := newBlockingStub()
+	s, _, _ := newContinuationServer(t, stub, dir)
+	srv := startWSServer(t, s)
+	defer srv.Close()
+
+	conn := dialWS(t, srv, "/ws")
+	defer conn.Close()
+	drainHandshake(t, conn)
+
+	op := ProviderOpRequest{
+		Name:    "anthropic",
+		BaseURL: "https://api.anthropic.com",
+		API:     "messages",
+		ModelOverrides: map[string]config.ModelOverride{
+			"claude-sonnet": {API: "messages"},
+			"gpt-fallback":  {API: "chat-completions", BaseURL: "https://gateway.example/v1"},
+		},
+	}
+	if err := conn.WriteJSON(WSMessage{Type: "provider_save", ProviderOp: &op}); err != nil {
+		t.Fatalf("send provider_save: %v", err)
+	}
+	cfg := readUntil(t, conn, 5*time.Second, func(m WSMessage) bool {
+		for _, p := range m.Providers {
+			if p.Name == "anthropic" {
+				return true
+			}
+		}
+		return false
+	})
+	var found *ProviderEntry
+	for i := range cfg.Providers {
+		if cfg.Providers[i].Name == "anthropic" {
+			found = &cfg.Providers[i]
+		}
+	}
+	if found == nil || found.API != "messages" {
+		t.Fatalf("pushed provider = %+v, want api messages", found)
+	}
+	if got := found.ModelOverrides["gpt-fallback"]; got.API != "chat-completions" || got.BaseURL != "https://gateway.example/v1" {
+		t.Fatalf("override = %+v", got)
+	}
+
+	// Persisted to the config file.
+	data, err := os.ReadFile(projectfile.DefaultSavePath(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"api: messages", "model_overrides:", "chat-completions", "gateway.example/v1"} {
+		if !strings.Contains(string(data), want) {
+			t.Fatalf("saved config missing %q:\n%s", want, data)
+		}
+	}
+}
+
+// TestProviderSaveDefaultAPIViaWS pins the legacy default profile's dialect
+// pin: provider_save on "default" stores openai_api and the push reflects it.
+func TestProviderSaveDefaultAPIViaWS(t *testing.T) {
+	dir := t.TempDir()
+	stub := newBlockingStub()
+	s, _, _ := newContinuationServer(t, stub, dir)
+	srv := startWSServer(t, s)
+	defer srv.Close()
+
+	conn := dialWS(t, srv, "/ws")
+	defer conn.Close()
+	drainHandshake(t, conn)
+
+	op := ProviderOpRequest{Name: "default", API: "responses"}
+	if err := conn.WriteJSON(WSMessage{Type: "provider_save", ProviderOp: &op}); err != nil {
+		t.Fatalf("send provider_save: %v", err)
+	}
+	cfg := readUntil(t, conn, 5*time.Second, func(m WSMessage) bool {
+		return len(m.Providers) > 0 && m.Providers[0].Name == "default" && m.Providers[0].API == "responses"
+	})
+	if cfg.Providers[0].API != "responses" {
+		t.Fatalf("default api = %q, want responses", cfg.Providers[0].API)
+	}
+	if got := s.ws.GetRuntimeConfig().OpenAIAPI; got != "responses" {
+		t.Fatalf("runtime OpenAIAPI = %q", got)
+	}
+	data, err := os.ReadFile(projectfile.DefaultSavePath(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "openai_api: responses") {
+		t.Fatalf("saved config missing openai_api:\n%s", data)
+	}
+}

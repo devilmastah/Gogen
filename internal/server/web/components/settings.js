@@ -811,6 +811,13 @@ const providerNameInput = document.getElementById('provider-name');
 const providerBaseURLInput = document.getElementById('provider-base-url');
 const providerKeyInput = document.getElementById('provider-api-key');
 const providerModelInput = document.getElementById('provider-model');
+const providerAPIInput = document.getElementById('provider-api');
+const providerOverridesList = document.getElementById('provider-overrides-list');
+const providerOverridesNote = document.getElementById('provider-overrides-note');
+const providerOverrideModelInput = document.getElementById('provider-override-model');
+const providerOverrideModelsList = document.getElementById('provider-override-models');
+const providerOverrideAPIInput = document.getElementById('provider-override-api');
+const providerOverrideAddBtn = document.getElementById('provider-override-add');
 const providerAddBtn = document.getElementById('provider-add-btn');
 const providerTestBtn = document.getElementById('provider-test-btn');
 const providerTestResult = document.getElementById('provider-test-result');
@@ -827,6 +834,92 @@ export function showProviderTest(text, kind) {
     providerTestResult.className = 'settings-note' + (kind ? ' ' + kind : '');
 }
 
+// Per-model dialect overrides for the provider currently being added/edited.
+// Persisted through provider_save; the default profile has no file slot for
+// them (its auto-detection is overridable only with the API selector above).
+let providerOverrides = {};
+let providerOverridesEditable = false;
+
+function renderProviderOverrides() {
+    if (!providerOverridesList) return;
+    providerOverridesList.innerHTML = '';
+    const models = Object.keys(providerOverrides).sort();
+    for (const model of models) {
+        const row = document.createElement('div');
+        row.className = 'provider-override-row';
+        const info = document.createElement('span');
+        const api = providerOverrides[model] && providerOverrides[model].api;
+        info.textContent = model + (api ? '  ·  ' + api : '');
+        row.appendChild(info);
+        const remove = document.createElement('button');
+        remove.type = 'button';
+        remove.textContent = 'Remove';
+        remove.disabled = !providerOverridesEditable;
+        remove.addEventListener('click', () => {
+            delete providerOverrides[model];
+            renderProviderOverrides();
+        });
+        row.appendChild(remove);
+        providerOverridesList.appendChild(row);
+    }
+    if (providerOverridesNote) {
+        providerOverridesNote.textContent = providerOverridesEditable
+            ? ''
+            : 'Per-model overrides are available on named providers; use the API selector for the default profile.';
+    }
+}
+
+// fillOverrideModels lists the models the provider serves (from the live
+// catalog) as datalist suggestions for the override model field.
+function fillOverrideModels(providerName) {
+    if (!providerOverrideModelsList) return;
+    providerOverrideModelsList.innerHTML = '';
+    const want = providerName || 'default';
+    for (const m of deps.getModels() || []) {
+        if ((m.provider || 'default') !== want) continue;
+        const opt = document.createElement('option');
+        opt.value = m.id;
+        providerOverrideModelsList.appendChild(opt);
+    }
+}
+
+function applyProviderToForm(p) {
+    providerNameInput.value = p.name;
+    providerBaseURLInput.value = p.baseUrl || '';
+    providerKeyInput.value = '';
+    providerModelInput.value = p.model || '';
+    if (providerAPIInput) providerAPIInput.value = p.api || '';
+    providerKeyInput.placeholder = p.apiKeySet ? 'API key (blank keeps stored)' : 'API key';
+    providerOverrides = {};
+    providerOverridesEditable = p.deletable === true;
+    if (p.modelOverrides) {
+        for (const [model, ov] of Object.entries(p.modelOverrides)) {
+            if (model) providerOverrides[model] = { api: (ov && ov.api) || '' };
+        }
+    }
+    renderProviderOverrides();
+    fillOverrideModels(p.name);
+    providerNameInput.focus();
+}
+
+if (providerOverrideAddBtn) {
+    providerOverrideAddBtn.addEventListener('click', () => {
+        if (!providerOverridesEditable) {
+            deps.showToast('Per-model overrides are available on named providers', 'error');
+            return;
+        }
+        const model = providerOverrideModelInput ? providerOverrideModelInput.value.trim() : '';
+        if (!model) {
+            deps.showToast('Model ID is required for an override', 'error');
+            return;
+        }
+        const api = providerOverrideAPIInput ? providerOverrideAPIInput.value : '';
+        providerOverrides[model] = { api };
+        if (providerOverrideModelInput) providerOverrideModelInput.value = '';
+        renderProviderOverrides();
+    });
+}
+
 function renderProviderList(providers) {
     if (!providerListEl || !Array.isArray(providers)) return;
     providerListEl.innerHTML = '';
@@ -835,7 +928,9 @@ function renderProviderList(providers) {
         row.className = 'provider-row';
         const info = document.createElement('span');
         info.className = 'provider-row-info';
-        info.textContent = p.name + (p.baseUrl ? '  ·  ' + p.baseUrl : '') + (p.apiKeySet ? '  ·  key •••' : '');
+        info.textContent = p.name + (p.baseUrl ? '  ·  ' + p.baseUrl : '')
+            + (p.api && p.api !== 'auto' ? '  ·  ' + p.api : '')
+            + (p.apiKeySet ? '  ·  key •••' : '');
         row.appendChild(info);
         const actions = document.createElement('span');
         actions.className = 'provider-row-actions';
@@ -851,14 +946,7 @@ function renderProviderList(providers) {
         const editBtn = document.createElement('button');
         editBtn.type = 'button';
         editBtn.textContent = 'Edit';
-        editBtn.addEventListener('click', () => {
-            providerNameInput.value = p.name;
-            providerBaseURLInput.value = p.baseUrl || '';
-            providerKeyInput.value = '';
-            providerModelInput.value = p.model || '';
-            providerKeyInput.placeholder = p.apiKeySet ? 'API key (blank keeps stored)' : 'API key';
-            providerNameInput.focus();
-        });
+        editBtn.addEventListener('click', () => applyProviderToForm(p));
         actions.appendChild(editBtn);
         const delBtn = document.createElement('button');
         delBtn.type = 'button';
@@ -908,7 +996,10 @@ function testProviderForm() {
     showProviderTest('Testing…', '');
     // Testing a saved provider by name uses its stored key; the
     // add-form test carries the typed endpoint (key included).
-    sendProviderOp('test_provider', { name, baseUrl, apiKey: providerKeyInput.value, model });
+    sendProviderOp('test_provider', {
+        name, baseUrl, apiKey: providerKeyInput.value, model,
+        api: providerAPIInput ? providerAPIInput.value : '',
+    });
 }
 
 if (providerAddBtn) {
@@ -921,7 +1012,12 @@ if (providerAddBtn) {
         const baseUrl = providerBaseURLInput.value.trim();
         const apiKey = providerKeyInput.value;
         const model = providerModelInput.value.trim();
-        sendProviderOp('provider_save', { name, baseUrl, apiKey, model });
+        const api = providerAPIInput ? providerAPIInput.value : '';
+        // The default profile has no file slot for per-model overrides; only
+        // send them for named providers (nil = keep stored).
+        const op = { name, baseUrl, apiKey, model, api };
+        if (name !== 'default') op.modelOverrides = providerOverrides;
+        sendProviderOp('provider_save', op);
         providerKeyInput.value = '';
         providerKeyInput.placeholder = 'API key (blank keeps stored)';
         showProviderTest('', '');

@@ -7,6 +7,7 @@ import (
 
 	"gogen/internal/agent"
 	"gogen/internal/automation"
+	"gogen/internal/config"
 	"gogen/internal/llm"
 	"gogen/internal/steerq"
 	"gogen/internal/streambuf"
@@ -164,10 +165,16 @@ type AutomationsRunsPayload struct {
 // push: name, base URL, optional default model, and whether a key is
 // stored — the key itself is NEVER pushed to the client.
 type ProviderEntry struct {
-	Name      string `json:"name"`
-	BaseURL   string `json:"baseUrl"`
-	Model     string `json:"model,omitempty"`
-	APIKeySet bool   `json:"apiKeySet"`
+	Name    string `json:"name"`
+	BaseURL string `json:"baseUrl"`
+	Model   string `json:"model,omitempty"`
+	// API is the profile's pinned wire dialect (empty/"auto" = per-model
+	// auto-detection).
+	API string `json:"api,omitempty"`
+	// ModelOverrides is the per-model dialect/endpoint pin map (the settings
+	// UI's per-model API switcher).
+	ModelOverrides map[string]config.ModelOverride `json:"modelOverrides,omitempty"`
+	APIKeySet      bool                            `json:"apiKeySet"`
 	// Deletable is false for the implicit default profile (built from the
 	// legacy config fields), which cannot be deleted.
 	Deletable bool `json:"deletable"`
@@ -178,8 +185,13 @@ type ProviderEntry struct {
 type ProviderOpRequest struct {
 	Name    string `json:"name,omitempty"`
 	BaseURL string `json:"baseUrl,omitempty"`
-	APIKey  string `json:"apiKey,omitempty"`
-	Model   string `json:"model,omitempty"`
+	// API pins the profile's wire dialect; a blank value keeps the stored
+	// one on update.
+	API string `json:"api,omitempty"`
+	// ModelOverrides replaces the stored per-model pin map when non-nil.
+	ModelOverrides map[string]config.ModelOverride `json:"modelOverrides,omitempty"`
+	APIKey         string                          `json:"apiKey,omitempty"`
+	Model          string                          `json:"model,omitempty"`
 }
 
 // ProviderTestResult is the test_provider reply: connectivity + model

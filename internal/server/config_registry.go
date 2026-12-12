@@ -2,6 +2,7 @@ package server
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -1201,6 +1202,12 @@ func buildConfigFields() map[string]fieldSpec {
 		sample: "https://example.com/v1",
 	})
 	add(fieldSpec{
+		name:   "openaiAPI",
+		get:    func(r *config.Config) any { return r.OpenAIAPI },
+		set:    func(r *config.Config, v any) { r.OpenAIAPI = v.(string) },
+		sample: "responses",
+	})
+	add(fieldSpec{
 		name:   "mcpServers",
 		get:    func(r *config.Config) any { return r.MCPServers },
 		set:    func(r *config.Config, v any) { r.MCPServers = v.([]config.MCPServerConfig) },
@@ -1208,6 +1215,20 @@ func buildConfigFields() map[string]fieldSpec {
 	})
 
 	return m
+}
+
+// RuntimeConfigFieldNames returns the sorted config option names a settings
+// surface may set (the client-settable allowlist). Exported for the TUI
+// settings panel: its table must cover this set or declare an explicit
+// exclusion, so a new web option cannot ship without a TUI decision.
+func RuntimeConfigFieldNames() []string {
+	fields := clientSettableFields()
+	out := make([]string, 0, len(fields))
+	for name := range fields {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // clientSettableFields returns the config option names the runtime-config

@@ -579,10 +579,34 @@
                         <input type="text" id="provider-base-url" placeholder="Base URL (https://…/v1)" autocomplete="off" aria-label="Provider base URL">
                         <input type="password" id="provider-api-key" placeholder="API key (blank keeps stored)" autocomplete="new-password" aria-label="Provider API key">
                         <input type="text" id="provider-model" placeholder="Default model (optional)" autocomplete="off" aria-label="Provider default model">
+                        <select id="provider-api" aria-label="Provider wire API">
+                            <option value="">API: auto-detect</option>
+                            <option value="chat-completions">API: chat completions</option>
+                            <option value="responses">API: responses</option>
+                            <option value="messages">API: messages</option>
+                            <option value="generate-content">API: generate content</option>
+                        </select>
                         <div class="provider-form-actions">
                             <button type="button" id="provider-test-btn" class="settings-btn-secondary">Test</button>
                             <button type="button" id="provider-add-btn">Add / Save</button>
                         </div>
+                    </div>
+                    <div id="provider-overrides">
+                        <div class="provider-overrides-title">Per-model API overrides <span class="settings-note">(optional — leave empty to use the auto-detected dialect)</span></div>
+                        <div id="provider-overrides-list"></div>
+                        <div class="provider-override-add">
+                            <input type="text" id="provider-override-model" list="provider-override-models" placeholder="Model ID" autocomplete="off" aria-label="Model ID to override">
+                            <datalist id="provider-override-models"></datalist>
+                            <select id="provider-override-api" aria-label="Override API">
+                                <option value="">Auto</option>
+                                <option value="chat-completions">chat completions</option>
+                                <option value="responses">responses</option>
+                                <option value="messages">messages</option>
+                                <option value="generate-content">generate content</option>
+                            </select>
+                            <button type="button" id="provider-override-add" class="settings-btn-secondary">Add override</button>
+                        </div>
+                        <div id="provider-overrides-note" class="settings-note"></div>
                     </div>
                     <div id="provider-test-result" class="settings-note"></div>
                 </div>

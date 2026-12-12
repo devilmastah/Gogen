@@ -121,10 +121,14 @@ type Workspace struct {
 	// MCPRegistry.
 	BoardChangedHook func(msg string)
 
-	// SubagentSpawner runs nested sessions for session agents. The web
-	// server installs it at construction (it needs the registry); set once
-	// before any session is created, read at session creation.
-	SubagentSpawner agent.SubagentSpawner
+	// subagentSpawner runs nested sessions for session agents. Both hosts
+	// install it at construction (the web server needs the registry; the TUI
+	// needs it before the settings panel can enable subagents live). It is
+	// guarded because a session factory may read it from a child's turn
+	// goroutine while a host wires a late one: use Get/SetSubagentSpawner. The
+	// field stays private so no caller can bypass the lock.
+	subagentMu      sync.RWMutex
+	subagentSpawner agent.SubagentSpawner
 
 	// ProviderFactory creates a per-session provider. It must seed the
 	// provider with the workspace Model + ThinkingLevel so a new pane's
@@ -182,6 +186,17 @@ type Workspace struct {
 	// here — ws.OpenAIProviders is authoritative (see above).
 	runtimeMu sync.RWMutex
 	runtime   config.Config
+
+	// persistMu serializes config-file writes (PersistConfig). Two callers
+	// can persist at once (a settings save and a provider/MCP edit, or two
+	// web handlers racing): each write is temp-file + rename, so concurrent
+	// runs race on the same target — harmless "no such file" on POSIX but a
+	// real ACCESS_DENIED on Windows when two renames target one open file.
+	// Lock order: persistMu may be held while taking wdMu (the write
+	// resolves the config path from the working dir); never the reverse.
+	// Callers build the snapshot (EffectiveConfig) BEFORE taking this lock,
+	// so persistMu is never held across runtimeMu/providerMu.
+	persistMu sync.Mutex
 
 	// fsMu serializes filesystem-mutating operations across sessions:
 	// editor writes (fs_write/fs_replace/fs_apply_patch) and agent tools
@@ -474,6 +489,40 @@ func (ws *Workspace) SetSubagentMaxConcurrent(n int) {
 	ws.flags().SetSubagentMaxConcurrent(n)
 }
 
+// GetSubagentSpawner returns the host's nested-session runner (nil when none is
+// wired). Thread-safe: session creation reads it while a host may wire one.
+func (ws *Workspace) GetSubagentSpawner() agent.SubagentSpawner {
+	if ws == nil {
+		return nil
+	}
+	ws.subagentMu.RLock()
+	defer ws.subagentMu.RUnlock()
+	return ws.subagentSpawner
+}
+
+// SetSubagentSpawner installs the host's nested-session runner. Thread-safe;
+// intended for construction and for a host enabling subagents at runtime.
+func (ws *Workspace) SetSubagentSpawner(sp agent.SubagentSpawner) {
+	if ws == nil {
+		return
+	}
+	ws.subagentMu.Lock()
+	ws.subagentSpawner = sp
+	ws.subagentMu.Unlock()
+}
+
+// EnsureBoardManager returns the shared board manager, creating it (rooted at
+// the current working dir / global board dir) on first use. Settings surfaces
+// call it when the board feature is enabled so the manager exists before the
+// next turn derives its tool set; the web server reaches the same code path
+// through applyBoardManagerToAll.
+func (ws *Workspace) EnsureBoardManager() *agent.BoardManager {
+	if ws == nil {
+		return nil
+	}
+	return ws.ensureBoardManager()
+}
+
 // GetBoardManager returns the shared project board manager (nil when the
 // board feature has never been enabled).
 func (ws *Workspace) GetBoardManager() *agent.BoardManager {
@@ -495,6 +544,17 @@ func (ws *Workspace) ensureBoardManager() *agent.BoardManager {
 	}
 	ws.boardManager.SetMaxItems(ws.GetRuntimeConfig().BoardMaxItems)
 	return ws.boardManager
+}
+
+// ApplyBoardItemLimit pushes the configured board ticket cap onto the shared
+// board manager (no-op when the board feature has never been enabled: the next
+// EnsureBoardManager seeds it). Exported for the settings surfaces: the web
+// registry's boardMaxItems applyLive reaches the same code path.
+func (ws *Workspace) ApplyBoardItemLimit() {
+	if ws == nil {
+		return
+	}
+	ws.applyBoardItemLimit()
 }
 
 // applyBoardItemLimit pushes the configured board ticket cap onto the shared
@@ -613,7 +673,7 @@ func (ws *Workspace) providerProfiles() []llm.ProviderProfile {
 	// The live additional-provider list (ws.OpenAIProviders) is
 	// authoritative — the runtime overlay's OpenAIProviders copy goes stale
 	// (provider_save writes the workspace store, never the overlay).
-	return llm.ProviderProfiles(r.OpenAIKey, r.OpenAIModel, r.OpenAIURL, config.ProviderAPIAuto, ws.GetOpenAIProviders())
+	return llm.ProviderProfiles(r.OpenAIKey, r.OpenAIModel, r.OpenAIURL, r.OpenAIAPI, ws.GetOpenAIProviders())
 }
 
 // codeIndexConfig is the config a search and the watch read. The runtime
@@ -701,7 +761,7 @@ func (ws *Workspace) NewSessionAgent(snap *agent.SessionSnapshot, id string) *ag
 		BoardManager:         ws.GetBoardManager(),
 		SkillsManager:        ws.skillsManager,
 		InstructionsEnabled:  runtimeCfg.AgentInstructionsEnabled(),
-		SubagentSpawner:      ws.SubagentSpawner,
+		SubagentSpawner:      ws.GetSubagentSpawner(),
 		SkillsEnabled:        ws.GetSkillsEnabled(),
 		TerminalEnabled:      ws.GetTerminalEnabled(),
 		CodeIndex:            ws.codeIndex,
@@ -844,5 +904,40 @@ func newWorkspaceFromAgent(a *agent.Agent, cfg *config.Config) *Workspace {
 			return a.Provider
 		}
 	}
+	// Point the initial agent at the workspace's shared, live-mutable stores
+	// (see adoptInitialAgent): every host must agree on the same flag store,
+	// board manager, skill manager, and code index, or a live settings toggle
+	// updates the workspace while the focused session keeps reading its own
+	// private values.
+	ws.adoptInitialAgent(a)
 	return ws
+}
+
+// adoptInitialAgent points the host's initial agent at the workspace's
+// shared, live-mutable stores: the single feature-flag store, the single
+// board manager, the skill manager, and the shared code index plus its
+// watch. Session agents receive the same pointers through NewSessionAgent;
+// without this call the initial (focused) session keeps the per-process
+// values setup.go seeded from the startup config, so a live settings toggle
+// would appear to work while changing nothing for the session on screen.
+//
+// This lives in the workspace constructor rather than in NewServer because
+// it is host-independent: the TUI embeds the same workspace core through
+// NewWorkspaceForHost and used to miss this wiring entirely. Idempotent —
+// re-assigning the same pointers is harmless, and the server no longer
+// repeats the assignments.
+//
+// Locking: reads only pointers published before the workspace is shared;
+// every setter here is the agent's own atomic store.
+func (ws *Workspace) adoptInitialAgent(a *agent.Agent) {
+	if ws == nil || a == nil {
+		return
+	}
+	a.SetFeatureFlags(ws.FeatureFlags())
+	a.SetBoardManager(ws.GetBoardManager())
+	a.SetSkillsManager(ws.skillsManager)
+	a.SetCodeIndex(ws.CodeIndex())
+	a.SetCodeIndexConfig(ws.codeIndexConfig)
+	ws.SetCodeIndexWatchSync(a.SyncCodeIndexWatch)
+	a.SyncCodeIndexWatch()
 }

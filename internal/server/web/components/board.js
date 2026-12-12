@@ -38,6 +38,12 @@ export function initBoard(d) {
 // ── Board rendering ──
 
 let lastBoardState = null;
+// JSON identity of the state the DOM already holds. The server re-broadcasts
+// a fresh board_state snapshot on every mutation; a snapshot whose content is
+// identical to what the DOM already shows must not wipe #board-columns and
+// rebuild every column and card (and close an open start-popover / move-mode
+// mode mid-interaction).
+let lastBoardStateSignature = null;
 let boardDragId = null;
 // Touch fallback for moving cards (HTML5 drag-and-drop does not work
 // on touch): tapping a card's ⇄ button enters "move mode" for that
@@ -110,15 +116,21 @@ export function setBoardStartPrompt(value) {
 
 export function handleBoardState(data) {
     if (data.boardState) {
-        lastBoardState = data.boardState;
+        const snap = data.boardState;
+        const signature = JSON.stringify(snap);
         // Rebuild only while the board pane is the active view: the
         // server broadcasts on every mutation (agent board-tool calls
         // included), and rebuilding a display:none pane wastes work.
         // Hidden panes pick the state up via renderBoard() on pane
-        // switch (app.js switchMainPane).
-        if (boardPaneVisible()) renderBoard();
+        // switch (app.js switchMainPane). An identical snapshot is also
+        // skipped entirely: the DOM already shows it, and re-rendering
+        // would wipe the columns and close the user's popover/move-mode.
+        const unchanged = signature === lastBoardStateSignature;
+        lastBoardState = snap;
+        lastBoardStateSignature = signature;
+        if (!unchanged && boardPaneVisible()) renderBoard();
         if (pendingBoardStartId) {
-            const item = (data.boardState.items || []).find((i) => i.id === pendingBoardStartId);
+            const item = (snap.items || []).find((i) => i.id === pendingBoardStartId);
             if (item && item.agentSession) {
                 pendingBoardStartId = null;
                 deps.onSessionListRequested();

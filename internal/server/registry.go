@@ -104,6 +104,24 @@ type sessionRuntime struct {
 	// never re-registered — resume/attach build a fresh one.
 	evicted atomic.Bool
 
+	// retiring marks a runtime whose OWNER is about to unregister it (the
+	// foreground subagent runner, once its blocking run is over). It is the
+	// narrower claim evicted cannot be there: the delivery worker must not
+	// start another queued turn, but the runtime is still legitimately in the
+	// registry while the caller flushes its outcome — marking it evicted made
+	// the orphan sweep delete a child session the parent had not persisted yet
+	// (see sweepOrphanedChild). Monotonic: a retiring runtime is unregistered
+	// immediately after, never reused.
+	retiring atomic.Bool
+
+	// userDeliveries counts the USER deliveries the worker has popped to run a
+	// turn. It lets the foreground subagent runner tell "the run was extended
+	// by a user's message" even in the window where the item already left the
+	// queue (popped) but its turn has not registered as active yet — reading
+	// the queue alone would call that run finished and unregister the runtime
+	// mid-delivery. Monotonic.
+	userDeliveries atomic.Uint64
+
 	// registry is the owning sessionRegistry. Set by register(); used by
 	// detach and the turn-end hook to evict the runtime when it becomes an
 	// orphan — no attached clients and no running turn (a warm runtime
@@ -1354,8 +1372,10 @@ func (r *sessionRegistry) evictOrphaned(rt *sessionRuntime) {
 	}
 	// Held runtimes (background continuable subagents) are exempt from
 	// orphan eviction for their whole lifecycle; the spawner releases them
-	// explicitly.
-	if rt.held.Load() {
+	// explicitly. A retiring runtime is mid-teardown by its owner (the
+	// foreground subagent runner, flushing the run's outcome) — evicting it
+	// here would race that flush.
+	if rt.held.Load() || rt.retiring.Load() {
 		return
 	}
 	if !rt.turnMu.TryLock() {

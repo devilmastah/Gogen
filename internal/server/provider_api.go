@@ -44,6 +44,13 @@ func wsHandleProviderSave(req *wsRequest) {
 			rc.OpenAIModel = op.Model
 			s.ws.SetDefaultModel(op.Model)
 		}
+		if api := strings.TrimSpace(op.API); api != "" {
+			if _, ok := config.NormalizeProviderAPI(api); !ok {
+				writeNoticeError(ws, "provider", fmt.Sprintf("Error: unknown api %q (want auto, chat-completions, responses, messages, or generate-content)", op.API))
+				return
+			}
+			rc.OpenAIAPI = api
+		}
 		s.ws.SetRuntimeConfig(rc)
 		// Refresh live session providers (SetProfiles rebuilds the default
 		// profile's clients), persist with secrets, broadcast.
@@ -65,15 +72,43 @@ func wsHandleProviderSave(req *wsRequest) {
 		}
 	}
 	entry := config.OpenAIProviderConfig{
-		Name:    name,
-		BaseURL: baseURL,
-		Model:   strings.TrimSpace(op.Model),
+		Name:           name,
+		BaseURL:        baseURL,
+		Model:          strings.TrimSpace(op.Model),
+		API:            strings.TrimSpace(op.API),
+		ModelOverrides: op.ModelOverrides,
+	}
+	if _, ok := config.NormalizeProviderAPI(entry.API); !ok {
+		writeNoticeError(ws, "provider", fmt.Sprintf("Error: unknown api %q (want auto, chat-completions, responses, messages, or generate-content)", op.API))
+		return
+	}
+	for modelID, ov := range op.ModelOverrides {
+		if strings.TrimSpace(modelID) == "" {
+			writeNoticeError(ws, "provider", "Error: model override key must be a model ID")
+			return
+		}
+		if _, ok := config.NormalizeProviderAPI(ov.API); !ok {
+			writeNoticeError(ws, "provider", fmt.Sprintf("Error: model override %q: unknown api %q", modelID, ov.API))
+			return
+		}
+		if ov.BaseURL != "" && !validHTTPURL(ov.BaseURL) {
+			writeNoticeError(ws, "provider", fmt.Sprintf("Error: model override %q: invalid base URL %q (want http(s))", modelID, ov.BaseURL))
+			return
+		}
 	}
 	if idx >= 0 {
 		// A blank apiKey on an existing profile keeps the stored key.
 		entry.APIKey = providers[idx].APIKey
 		if op.APIKey != "" {
 			entry.APIKey = op.APIKey
+		}
+		// A blank API / nil override map keeps the stored values (the modal
+		// only sends what the user changed); an explicit list replaces.
+		if entry.API == "" {
+			entry.API = providers[idx].API
+		}
+		if op.ModelOverrides == nil {
+			entry.ModelOverrides = providers[idx].ModelOverrides
 		}
 		providers[idx] = entry
 	} else {
@@ -146,6 +181,9 @@ func wsHandleTestProvider(req *wsRequest) {
 				}
 				if provReq.Model == "" {
 					provReq.Model = p.Model
+				}
+				if provReq.API == "" {
+					provReq.API = p.API
 				}
 				break
 			}

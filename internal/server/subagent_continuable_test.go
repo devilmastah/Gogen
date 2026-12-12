@@ -83,7 +83,7 @@ func waitForChildSpawnsSettled(t *testing.T, s *Server) {
 
 func continuableSpawner(t *testing.T, s *Server) *subagentSpawner {
 	t.Helper()
-	sp, ok := s.ws.SubagentSpawner.(*subagentSpawner)
+	sp, ok := s.ws.GetSubagentSpawner().(*subagentSpawner)
 	if !ok {
 		t.Fatal("workspace spawner is not a *subagentSpawner")
 	}

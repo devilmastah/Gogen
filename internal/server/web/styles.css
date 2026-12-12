@@ -3076,7 +3076,10 @@
             gap: 6px;
             margin-bottom: 8px;
         }
-        .provider-form input {
+        .provider-form input,
+        .provider-form select,
+        .provider-override-add input,
+        .provider-override-add select {
             font-family: var(--mono);
             font-size: 0.8em;
             padding: 4px 6px;
@@ -3084,6 +3087,40 @@
             border: 1px solid var(--border);
             border-radius: var(--radius-sm);
             color: var(--fg);
+        }
+        .provider-form select {
+            grid-column: 1 / -1;
+        }
+        .provider-overrides {
+            margin-bottom: 10px;
+        }
+        .provider-overrides-title {
+            font-size: 0.78em;
+            margin-bottom: 4px;
+        }
+        .provider-override-add {
+            display: flex;
+            gap: 6px;
+            margin-top: 4px;
+        }
+        .provider-override-add input {
+            flex: 1;
+        }
+        .provider-override-row {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 6px;
+            font-family: var(--mono);
+            font-size: 0.78em;
+            padding: 2px 0;
+        }
+        .provider-override-row button {
+            font-family: var(--sans);
+            font-size: 0.75em;
+            padding: 2px 8px;
+            border-radius: var(--radius-sm);
+            cursor: pointer;
         }
         .provider-form-actions {
             grid-column: 1 / -1;

@@ -576,7 +576,7 @@ func (s *Server) sessionDelete(ctx context.Context, ws *wsConn, pane **sessionRu
 		notifyParent = true
 		// A finished continuable child's completion notice already
 		// delivered its outcome: its delete is housekeeping, no notice.
-		if sp, ok := s.ws.SubagentSpawner.(*subagentSpawner); ok {
+		if sp, ok := s.ws.GetSubagentSpawner().(*subagentSpawner); ok {
 			if c := sp.Get(id); c != nil && c.IsFinished() {
 				notifyParent = false
 			}
