@@ -13,6 +13,15 @@ const (
 	DefaultChunkOverlap = 5
 	// BatchSize is the most chunks sent in one embeddings request.
 	BatchSize = 32
+	// DefaultEmbedTokens is the request budget when the setting is unset.
+	// A text is estimated as one token per byte. 30720 stays under a
+	// 40960-token embedding window, with room for the special tokens the
+	// server adds. EmbedTokenLimit is the bounds check.
+	DefaultEmbedTokens = 30720
+	// minEmbedTokens and maxEmbedTokens bound the embeddings-tab setting.
+	// A value outside the range becomes DefaultEmbedTokens.
+	minEmbedTokens = 256
+	maxEmbedTokens = 1 << 20
 	// KeepChunks is how many nearest chunks are grouped into the result.
 	KeepChunks = 24
 	// MaxFiles is how many files the result includes.
@@ -61,7 +70,25 @@ type Identity struct {
 	Model        string
 	ChunkLines   int
 	ChunkOverlap int
-	Boundaries   string
+	// EmbedTokens is the most estimated tokens in one embeddings request.
+	// Zero means DefaultEmbedTokens. An index written before this field
+	// stores zero and matches the default.
+	EmbedTokens int
+	Boundaries  string
+}
+
+// EmbedTokenLimit returns the request budget. A value outside 256–1048576,
+// including zero, is DefaultEmbedTokens.
+func EmbedTokenLimit(n int) int {
+	if n < minEmbedTokens || n > maxEmbedTokens {
+		return DefaultEmbedTokens
+	}
+	return n
+}
+
+// EmbedLimit is this identity's request budget.
+func (id Identity) EmbedLimit() int {
+	return EmbedTokenLimit(id.EmbedTokens)
 }
 
 // canonicalBoundaries treats an empty value as the line window.
@@ -79,6 +106,7 @@ func (id Identity) Same(other Identity) bool {
 		id.Model == other.Model &&
 		id.ChunkLines == other.ChunkLines &&
 		id.ChunkOverlap == other.ChunkOverlap &&
+		id.EmbedLimit() == other.EmbedLimit() &&
 		canonicalBoundaries(id.Boundaries) == canonicalBoundaries(other.Boundaries)
 }
 

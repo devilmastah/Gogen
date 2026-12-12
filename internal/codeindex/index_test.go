@@ -124,6 +124,64 @@ func TestChunkCustom(t *testing.T) {
 	}
 }
 
+func TestEmbedFlushesOnTokenBudget(t *testing.T) {
+	dir := t.TempDir()
+	line := strings.Repeat("a", DefaultEmbedTokens)
+	writeTree(t, filepath.Join(dir, "big.txt"), line+"\n"+line+"\n"+line+"\n")
+	emb := &fakeEmb{vec: unitVec}
+	ix := Open(dir)
+	id := Identity{Model: "m", ChunkLines: 40, ChunkOverlap: 0}
+	if err := ix.Rebuild(context.Background(), emb, id); err != nil {
+		t.Fatal(err)
+	}
+	batches := fileBatches(emb)
+	if len(batches) != 3 {
+		t.Fatalf("batches = %d, want 3", len(batches))
+	}
+	for i, batch := range batches {
+		if len(batch) != 1 {
+			t.Fatalf("batch %d len = %d, want 1", i, len(batch))
+		}
+		if estimateEmbedTokens(batch[0]) > DefaultEmbedTokens {
+			t.Fatalf("batch %d tokens = %d", i, estimateEmbedTokens(batch[0]))
+		}
+	}
+	if ix.Snapshot().ChunksTotal != 3 {
+		t.Fatalf("stored chunks = %d, want 3", ix.Snapshot().ChunksTotal)
+	}
+}
+
+func TestEmbedBudgetFollowsIdentity(t *testing.T) {
+	dir := t.TempDir()
+	line := strings.Repeat("a", 256)
+	writeTree(t, filepath.Join(dir, "big.txt"), line+"\n"+line+"\n"+line+"\n")
+	emb := &fakeEmb{vec: unitVec}
+	ix := Open(dir)
+	id := Identity{Model: "m", ChunkLines: 40, ChunkOverlap: 0, EmbedTokens: 256}
+	if err := ix.Rebuild(context.Background(), emb, id); err != nil {
+		t.Fatal(err)
+	}
+	batches := fileBatches(emb)
+	if len(batches) != 3 {
+		t.Fatalf("batches = %d, want 3", len(batches))
+	}
+}
+
+func TestEmbedKeepsSmallChunksTogether(t *testing.T) {
+	dir := t.TempDir()
+	writeTree(t, filepath.Join(dir, "a.go"), "alpha\n")
+	writeTree(t, filepath.Join(dir, "b.go"), "beta\n")
+	emb := &fakeEmb{vec: unitVec}
+	ix := Open(dir)
+	if err := ix.Rebuild(context.Background(), emb, Identity{Model: "m", ChunkLines: 40, ChunkOverlap: 5}); err != nil {
+		t.Fatal(err)
+	}
+	batches := fileBatches(emb)
+	if len(batches) != 1 || len(batches[0]) != 2 {
+		t.Fatalf("batches = %#v", batches)
+	}
+}
+
 func TestChunkOverlapZero(t *testing.T) {
 	text := strings.Repeat("x\n", 20)
 	got := ChunkText("a.go", text, 10, 0)
@@ -253,6 +311,16 @@ func TestSkipSecretsAndJunk(t *testing.T) {
 	writeTree(t, filepath.Join(dir, "node_modules", "pkg", "a.js"), "SECRETNODE\n")
 	writeTree(t, filepath.Join(dir, "vendor", "lib.go"), "SECRETVENDOR\n")
 	writeTree(t, filepath.Join(dir, ".hidden", "x.go"), "SECRETDOT\n")
+	writeTree(t, filepath.Join(dir, "icon.svg"), "SECRETSVG\n")
+	writeTree(t, filepath.Join(dir, "__pycache__", "mod.pyc"), "SECRETPYC\n")
+	writeTree(t, filepath.Join(dir, "loose.pyo"), "SECRETPYO\n")
+	writeTree(t, filepath.Join(dir, "package-lock.json"), "SECRETNPMLOCK\n")
+	writeTree(t, filepath.Join(dir, "yarn.lock"), "SECRETYARN\n")
+	writeTree(t, filepath.Join(dir, "pnpm-lock.yaml"), "SECRETPNPM\n")
+	writeTree(t, filepath.Join(dir, "Cargo.lock"), "SECRETCARGO\n")
+	writeTree(t, filepath.Join(dir, "go.sum"), "SECRETGOSUM\n")
+	writeTree(t, filepath.Join(dir, "poetry.lock"), "SECRETPOETRY\n")
+	writeTree(t, filepath.Join(dir, "app.js.map"), "SECRETMAP\n")
 	writeTree(t, filepath.Join(dir, "nul.go"), "ok\x00no\n")
 	big := make([]byte, MaxFileBytes+1)
 	for i := range big {
@@ -271,7 +339,10 @@ func TestSkipSecretsAndJunk(t *testing.T) {
 		t.Fatal(err)
 	}
 	joined := strings.Join(emb.texts(), "\n")
-	for _, secret := range []string{"SECRETENV", "SECRETLOCAL", "SECRETGITCRED", "SECRETNPM", "secret conf", "SECRETPEM", "SECRETRSA", "SECRETED", "SECRETP12", "SECRETSTATE", "SECRETGIT", "SECRETNODE", "SECRETVENDOR", "SECRETDOT", "ok\x00no"} {
+	for _, secret := range []string{
+		"SECRETENV", "SECRETLOCAL", "SECRETGITCRED", "SECRETNPM", "secret conf", "SECRETPEM", "SECRETRSA", "SECRETED", "SECRETP12", "SECRETSTATE", "SECRETGIT", "SECRETNODE", "SECRETVENDOR", "SECRETDOT", "ok\x00no",
+		"SECRETSVG", "SECRETPYC", "SECRETPYO", "SECRETNPMLOCK", "SECRETYARN", "SECRETPNPM", "SECRETCARGO", "SECRETGOSUM", "SECRETPOETRY", "SECRETMAP",
+	} {
 		if strings.Contains(joined, secret) {
 			t.Fatalf("embedded skipped content %q", secret)
 		}

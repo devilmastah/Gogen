@@ -297,6 +297,7 @@ func (ix *Index) refresh(ctx context.Context, emb Embedder, id Identity, force b
 	var rows []pending
 	var pendingRows []int
 	var texts []string
+	batchTokens := 0
 	dim := 0
 	if reuse {
 		dim = old.Meta.Dimension
@@ -306,8 +307,9 @@ func (ix *Index) refresh(ctx context.Context, emb Embedder, id Identity, force b
 	didEmbed := false
 
 	// flush embeds the queued batch and fills the rows it belongs to. The
-	// queue is at most BatchSize chunks, so the scan never holds every file
-	// and chunk text in memory at once.
+	// queue is at most BatchSize chunks and the identity's token budget,
+	// so the scan never holds every file and chunk text in memory
+	// at once and one request stays inside an embedding context window.
 	flush := func() error {
 		if len(texts) == 0 {
 			return nil
@@ -349,6 +351,7 @@ func (ix *Index) refresh(ctx context.Context, emb Embedder, id Identity, force b
 		}
 		texts = texts[:0]
 		pendingRows = pendingRows[:0]
+		batchTokens = 0
 		return nil
 	}
 	handleFlushError := func(err error) (stored, bool, error) {
@@ -368,7 +371,7 @@ func (ix *Index) refresh(ctx context.Context, emb Embedder, id Identity, force b
 		if !ok {
 			continue
 		}
-		parts := ChunkSource(rel, text, id.ChunkLines, id.ChunkOverlap)
+		parts := ChunkSource(rel, text, id.ChunkLines, id.ChunkOverlap, id.EmbedTokens)
 		for _, c := range parts {
 			row := pending{disk: diskChunk{Path: c.Path, Start: c.Start, End: c.End, Hash: c.Hash}}
 			if reuse {
@@ -385,13 +388,15 @@ func (ix *Index) refresh(ctx context.Context, emb Embedder, id Identity, force b
 					didEmbed = true
 					ix.setProgress(Progress{Phase: PhaseEmbedding, FilesTotal: len(rels)})
 				}
-				pendingRows = append(pendingRows, len(rows)-1)
-				texts = append(texts, c.Text)
-				if len(texts) >= BatchSize {
+				tok := estimateEmbedTokens(c.Text)
+				if len(texts) > 0 && (len(texts) >= BatchSize || batchTokens+tok > id.EmbedLimit()) {
 					if err := flush(); err != nil {
 						return handleFlushError(err)
 					}
 				}
+				pendingRows = append(pendingRows, len(rows)-1)
+				texts = append(texts, c.Text)
+				batchTokens += tok
 			}
 		}
 	}
@@ -438,8 +443,9 @@ func (ix *Index) refresh(ctx context.Context, emb Embedder, id Identity, force b
 	meta := metaFile{
 		Provider: id.Provider, BaseURL: id.BaseURL, Model: id.Model,
 		Dimension: dim, ChunkLines: id.ChunkLines, ChunkOverlap: id.ChunkOverlap,
-		Boundaries: id.Boundaries,
-		Files:      len(fileSet), Chunks: len(chunks),
+		EmbedTokens: id.EmbedLimit(),
+		Boundaries:  id.Boundaries,
+		Files:       len(fileSet), Chunks: len(chunks),
 	}
 	if dim == 0 {
 		meta.Dimension = 0

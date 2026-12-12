@@ -40,9 +40,12 @@ type metaFile struct {
 	Dimension    int    `json:"dimension"`
 	ChunkLines   int    `json:"chunkLines"`
 	ChunkOverlap int    `json:"chunkOverlap"`
-	Boundaries   string `json:"boundaries,omitempty"`
-	Files        int    `json:"files"`
-	Chunks       int    `json:"chunks"`
+	// EmbedTokens is the request budget this index was built with. Zero is
+	// an index from before the field and means the default budget.
+	EmbedTokens int    `json:"embedTokens,omitempty"`
+	Boundaries  string `json:"boundaries,omitempty"`
+	Files       int    `json:"files"`
+	Chunks      int    `json:"chunks"`
 	// ChunksFile and VectorsFile name the generation this meta commits.
 	// Empty means the original chunks.json and vectors.bin.
 	ChunksFile  string `json:"chunksFile,omitempty"`
@@ -56,6 +59,7 @@ func (m metaFile) identity() Identity {
 		Model:        m.Model,
 		ChunkLines:   m.ChunkLines,
 		ChunkOverlap: m.ChunkOverlap,
+		EmbedTokens:  m.EmbedTokens,
 		Boundaries:   m.Boundaries,
 	}
 }

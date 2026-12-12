@@ -14,19 +14,21 @@ func skipDir(name string) bool {
 		return true
 	}
 	switch strings.ToLower(name) {
-	case "node_modules", "vendor":
+	case "node_modules", "vendor", "__pycache__":
 		return true
 	}
 	return false
 }
 
-// skipFile reports whether a file name is left out of the index.
-func skipFile(name string) bool {
+// SkipFile reports whether a base name is excluded from both keyword
+// discovery and embedding (known secret files, assets and generated noise).
+func SkipFile(name string) bool {
 	lower := strings.ToLower(name)
 	switch lower {
 	case ".env", ".git-credentials", ".netrc", ".npmrc", ".pgpass", ".pypirc",
 		"id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
-		"gogen.conf", "credentials", "credentials.json", "secrets", "secrets.json":
+		"gogen.conf", "credentials", "credentials.json", "secrets", "secrets.json",
+		"package-lock.json", "yarn.lock", "pnpm-lock.yaml", "cargo.lock", "go.sum", "poetry.lock":
 		return true
 	}
 	if strings.HasPrefix(lower, ".env.") {
@@ -41,8 +43,9 @@ func skipFile(name string) bool {
 	}
 	switch ext {
 	case "pem", "key", "p12", "pfx", "keystore", "jks", "ppk", "kdbx", "ovpn",
-		"png", "jpg", "jpeg", "gif", "webp", "pdf", "zip", "gz",
-		"exe", "dll", "so", "dylib", "wasm", "mp4", "mp3", "ico", "woff", "woff2":
+		"png", "jpg", "jpeg", "gif", "webp", "svg", "pdf", "zip", "gz",
+		"exe", "dll", "so", "dylib", "wasm", "mp4", "mp3", "ico", "woff", "woff2",
+		"pyc", "pyo", "map":
 		return true
 	}
 	return false
@@ -80,7 +83,7 @@ func walkFiles(root string) (string, []string, error) {
 		if d.Type()&os.ModeSymlink != 0 {
 			return nil
 		}
-		if skipFile(name) {
+		if SkipFile(name) {
 			return nil
 		}
 		rel, err := filepath.Rel(root, path)

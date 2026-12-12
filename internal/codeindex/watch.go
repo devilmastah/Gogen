@@ -212,12 +212,12 @@ func skipWatchEvent(root, path string) bool {
 	if err == nil && info.IsDir() {
 		return skipDir(base)
 	}
-	if skipFile(base) {
+	if SkipFile(base) {
 		return true
 	}
 	// The path is a file, or it is already gone. skipDir is true for every
 	// name that starts with a dot, and that would hide an indexed dotfile
-	// such as .gitignore. A gone node_modules or vendor is still skipped.
+	// such as .gitignore. A gone node_modules, vendor, or __pycache__ is still skipped.
 	if err != nil && !strings.HasPrefix(base, ".") && skipDir(base) {
 		return true
 	}
