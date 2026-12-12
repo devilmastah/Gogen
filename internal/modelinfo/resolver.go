@@ -1,6 +1,8 @@
-// Package modelinfo resolves a model's context window size from the
-// models.dev registry, given only a provider base URL — no provider-specific
-// code required. Designed to slot into gogen's internal/llm package.
+// Package modelinfo resolves a model's context window size, pricing,
+// accepted reasoning-effort values, description, and wire protocol from the
+// models.dev registry (v2), given only a provider base URL — no
+// provider-specific code required. Designed to slot into gogen's internal/llm
+// package.
 //
 // The full registry JSON is downloaded at most once per cacheTTL; a restart
 // reuses the on-disk cache while it is younger than that. Lookups are pure
@@ -15,6 +17,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,9 +27,15 @@ import (
 )
 
 const (
-	registryURL = "https://models.dev/api.json"
+	// registryURL is the models.dev v2 registry. v2 is what carries the
+	// per-model wire protocol declarations ("api" + "recommended_api") that
+	// automatic dialect detection needs; the v1 document has no such field.
+	// v1 was also strictly a subset for the fields gogen consumes: v2 was
+	// verified to carry every v1 provider base URL and to agree on every
+	// overlapping model's context limit, reasoning-effort set and price.
+	registryURL = "https://models.dev/experimental/v2.0/api.json"
 	// registryMaxBytes caps the registry download (see fetchRemote). The real
-	// registry is a few hundred KiB; anything past this is not a registry.
+	// v2 registry is ~13 MiB; anything past this is not a registry.
 	registryMaxBytes = 32 << 20
 	// cacheTTL is how long a loaded registry — in memory, or on disk via the
 	// cache file's mtime — counts as fresh. models.dev only changes when a
@@ -40,8 +49,10 @@ const (
 	// look stale), not less. The longer TTL is what makes mtime-stamping pay
 	// off — a cache written seconds ago is reused instead of re-fetched.
 	cacheTTL = 6 * time.Hour
-	// fetchTimeout bounds background network I/O only — Resolve never waits on it.
-	fetchTimeout = 3 * time.Second
+	// fetchTimeout bounds background network I/O only — Resolve never waits
+	// on it. Larger than the v1 timeout because the v2 document is roughly
+	// twice the size; a slow link must not turn every warm-up into a failure.
+	fetchTimeout = 15 * time.Second
 	// failBackoff avoids hammering models.dev (or re-entering refresh) after a miss.
 	failBackoff = 30 * time.Second
 )
@@ -59,41 +70,100 @@ type Cost struct {
 	CacheRead float64 `json:"cache_read"`
 }
 
-// reasoningOption is one entry in a model's reasoning_options array.
-// Models.dev uses three types: "toggle" (on/off, no graded effort),
-// "effort" (accepted reasoning_effort string values), and "budget_tokens"
-// (reasoning-token budget bounds, not string effort).
-type reasoningOption struct {
-	Type   string   `json:"type"`
-	Values []string `json:"values"` // JSON null entries decode to ""; see ReasoningEfforts
-	Min    int64    `json:"min,omitempty"`
-	Max    int64    `json:"max,omitempty"`
+// apiEntry is one wire-protocol entry of a v2 model: the endpoint that serves
+// that protocol for the model.
+type apiEntry struct {
+	BaseURL string `json:"base_url"`
 }
 
+// supportedProtocols gates Protocol to the wire dialects gogen implements.
+var supportedProtocols = map[string]bool{
+	"chat-completions": true,
+	"responses":        true,
+	"messages":         true,
+	"generate-content": true,
+}
+
+// protocolPreference is the deterministic order used when a model declares
+// several protocols and none is recommended.
+var protocolPreference = []string{"chat-completions", "responses", "messages", "generate-content"}
+
+// modelEntry is one v2 registry model. Only the fields gogen consumes are
+// modelled; the raw registry body is cached verbatim, so unmodelled fields
+// survive on disk.
 type modelEntry struct {
-	ID               string            `json:"id"`
-	Name             string            `json:"name"`
-	Description      string            `json:"description"`
-	Limit            Limit             `json:"limit"`
-	Cost             Cost              `json:"cost"`
-	ReasoningOptions []reasoningOption `json:"reasoning_options"`
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Limit       Limit  `json:"limit"`
+	// Reference: capabilities.reasoning.effort (v1's reasoning_options array
+	// was replaced by this shape; the effort sets were verified identical for
+	// every overlapping model).
+	Capabilities struct {
+		Reasoning struct {
+			Effort []string `json:"effort"`
+		} `json:"reasoning"`
+	} `json:"capabilities"`
+	// Reference: cost.text.input.price / cost.text.output.price /
+	// cost.text.input.cache.read (v1 had the flat cost.input/output/cache_read).
+	Cost struct {
+		Text struct {
+			Input struct {
+				Price float64 `json:"price"`
+				Cache struct {
+					Read float64 `json:"read"`
+				} `json:"cache"`
+			} `json:"input"`
+			Output struct {
+				Price float64 `json:"price"`
+			} `json:"output"`
+		} `json:"text"`
+	} `json:"cost"`
+	// API declares the protocols the model speaks, each with its endpoint.
+	API            map[string]apiEntry `json:"api"`
+	RecommendedAPI string              `json:"recommended_api"`
 }
 
 // ReasoningEfforts returns the accepted reasoning_effort string values
-// declared by effort-type reasoning options, in registry order. Null entries
-// in the registry's values array decode to "" and are skipped. Models with
-// only toggle/budget control (or no options) yield an empty slice, meaning
-// "no reasoning_effort control".
+// declared by the model's reasoning capability, in registry order. Null
+// entries decode to "" and are skipped. Models with no effort control (toggle
+// or budget only) yield an empty slice.
 func (m modelEntry) ReasoningEfforts() []string {
 	var out []string
-	for _, opt := range m.ReasoningOptions {
-		if opt.Type != "effort" {
+	for _, v := range m.Capabilities.Reasoning.Effort {
+		if v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// cost converts the nested v2 pricing to the flat public form.
+func (m modelEntry) cost() *Cost {
+	return &Cost{
+		Input:     m.Cost.Text.Input.Price,
+		Output:    m.Cost.Text.Output.Price,
+		CacheRead: m.Cost.Text.Input.Cache.Read,
+	}
+}
+
+// protocols returns the wire protocols the model declares, recommended first,
+// restricted to the dialects gogen implements.
+func (m modelEntry) protocols() []string {
+	var out []string
+	seen := make(map[string]bool, len(m.API))
+	if supportedProtocols[m.RecommendedAPI] {
+		if _, listed := m.API[m.RecommendedAPI]; listed {
+			out = append(out, m.RecommendedAPI)
+			seen[m.RecommendedAPI] = true
+		}
+	}
+	for _, p := range protocolPreference {
+		if seen[p] {
 			continue
 		}
-		for _, v := range opt.Values {
-			if v != "" {
-				out = append(out, v)
-			}
+		if _, listed := m.API[p]; listed {
+			out = append(out, p)
 		}
 	}
 	return out
@@ -102,8 +172,6 @@ func (m modelEntry) ReasoningEfforts() []string {
 type providerEntry struct {
 	ID     string                `json:"id"`
 	Name   string                `json:"name"`
-	API    string                `json:"api"` // base URL, e.g. "https://opencode.ai/inference/v1"
-	NPM    string                `json:"npm"`
 	Models map[string]modelEntry `json:"models"`
 }
 
@@ -112,15 +180,23 @@ type registry map[string]providerEntry
 
 // Resolver fetches the models.dev registry once and answers lookups from memory.
 type Resolver struct {
-	mu         sync.RWMutex
-	data       registry
-	byAPI      map[string]providerEntry // normalizeURL(api) → provider
-	fetchedAt  time.Time
-	cachePath  string // optional on-disk cache, e.g. <project>/.gogen/models.json
-	client     *http.Client
-	refreshing bool
-	lastFail   time.Time
-	url        string // empty means registryURL; overridden in tests
+	mu   sync.RWMutex
+	data registry
+	// byBase indexes the registry the way callers query it: normalized
+	// endpoint base URL → model ID → entry. A v2 model carries one endpoint
+	// per protocol; every one of them indexes the same entry, so a configured
+	// profile base URL matches whichever protocol it was copied from.
+	byBase map[string]map[string]modelEntry
+	// baseProvider maps a normalized base URL to the provider that declared
+	// it (first provider ID in sorted order), for error messages and
+	// diagnostics.
+	baseProvider map[string]string
+	fetchedAt    time.Time
+	cachePath    string // optional on-disk cache, e.g. <project>/.gogen/models.json
+	client       *http.Client
+	refreshing   bool
+	lastFail     time.Time
+	url          string // empty means registryURL; overridden in tests
 }
 
 // offlineRegistry disables the DEFAULT registry download process-wide; see
@@ -133,7 +209,7 @@ var offlineRegistry atomic.Bool
 // pointed at an explicit URL (the tests in this package) is unaffected.
 //
 // Test binaries call this first. A unit test must not depend on the public
-// registry, and every provider a test builds otherwise started its own ~6 MB
+// registry, and every provider a test builds otherwise started its own ~13 MB
 // download and parse — under the race detector that parsing dominated the run
 // (four concurrent catalog unmarshals were in flight when a CI test binary hit
 // its timeout). Call before creating resolvers.
@@ -169,7 +245,8 @@ func (r *Resolver) SetCachePath(path string) {
 	}
 	r.cachePath = path
 	r.data = nil
-	r.byAPI = nil
+	r.byBase = nil
+	r.baseProvider = nil
 	r.fetchedAt = time.Time{}
 	r.lastFail = time.Time{}
 }
@@ -190,7 +267,7 @@ func (r *Resolver) Warm() {
 }
 
 // setDataLocked installs a registry that was just fetched from the network and
-// rebuilds the API-URL index. Caller must hold r.mu for writing.
+// rebuilds the base-URL index. Caller must hold r.mu for writing.
 func (r *Resolver) setDataLocked(data registry) {
 	r.setDataAtLocked(data, time.Now())
 }
@@ -204,16 +281,44 @@ func (r *Resolver) setDataAtLocked(data registry, fetchedAt time.Time) {
 	r.data = data
 	r.fetchedAt = fetchedAt
 	r.lastFail = time.Time{}
-	r.byAPI = make(map[string]providerEntry, len(data))
-	for id, p := range data {
+	r.byBase = make(map[string]map[string]modelEntry, len(data))
+	r.baseProvider = make(map[string]string, len(data))
+
+	// Deterministic provider order: a (base URL, model) pair declared by two
+	// providers must resolve the same way in every process. The first
+	// provider ID in sorted order wins.
+	ids := make([]string, 0, len(data))
+	for id := range data {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		p := data[id]
 		if p.ID == "" {
 			p.ID = id
 		}
-		key := normalizeURL(p.API)
-		if key == "" {
-			continue
+		for modelID, m := range p.Models {
+			if m.ID == "" {
+				m.ID = modelID
+			}
+			for _, api := range m.API {
+				base := normalizeURL(api.BaseURL)
+				if base == "" {
+					continue
+				}
+				models := r.byBase[base]
+				if models == nil {
+					models = make(map[string]modelEntry, 32)
+					r.byBase[base] = models
+				}
+				if _, exists := models[modelID]; !exists {
+					models[modelID] = m
+				}
+				if _, exists := r.baseProvider[base]; !exists {
+					r.baseProvider[base] = p.ID
+				}
+			}
 		}
-		r.byAPI[key] = p
 	}
 }
 
@@ -242,7 +347,7 @@ func (r *Resolver) load() error {
 		return nil
 	}
 
-	if diskData, diskMTime, diskErr := r.readDiskCache(); diskErr == nil {
+	if diskData, diskMTime, diskErr := r.readDiskCache(); diskErr == nil && usableRegistry(diskData) {
 		// fetchedAt follows the file's mtime: refreshAsync below then only
 		// fetches when the cache is actually older than cacheTTL.
 		r.setDataAtLocked(diskData, diskMTime)
@@ -286,6 +391,12 @@ func (r *Resolver) refreshAsync() {
 
 	go func() {
 		data, raw, err := r.fetchRemote()
+		if err == nil && !usableRegistry(data) {
+			// A response that parses but cannot answer any lookup (an empty
+			// document, or a v1-shaped rollback) is a failed fetch: keeping
+			// it would blank the registry for a whole TTL.
+			err = fmt.Errorf("models.dev registry has no usable model api entries")
+		}
 
 		r.mu.Lock()
 		if err != nil {
@@ -333,7 +444,7 @@ func (r *Resolver) fetchRemote() (registry, []byte, error) {
 	// Bound the download: the response is parsed and kept verbatim in memory
 	// for the disk cache, so an unbounded registry (a broken or hostile
 	// endpoint, a proxy error page that never ends) would exhaust the heap.
-	// 32 MiB is ~100x the real registry. An oversized response is a real
+	// 32 MiB is ~2.5x the real v2 registry. An oversized response is a real
 	// error, and the caller keeps whatever cache it already has.
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, registryMaxBytes+1))
 	if err != nil {
@@ -384,10 +495,9 @@ func (r *Resolver) readDiskCache() (registry, time.Time, error) {
 // raw is written verbatim rather than a re-marshal of the parsed registry:
 // that skips a full marshal on every fetch and, more importantly, is lossless —
 // any field this package does not model (unknown provider/model keys, new API
-// fields) survives in the cache. Keeping the cache raw is also why providers
-// without an "api" field are NOT filtered out here: setDataAtLocked already
-// skips them when building the byAPI lookup index, which is the only place
-// their absence matters, and filtering would force the marshal back.
+// fields) survives in the cache. A model without a usable api base URL is
+// simply absent from the byBase index, which is the only place it could
+// matter; filtering would force the marshal back.
 func (r *Resolver) writeDiskCache(cachePath string, raw []byte) {
 	if cachePath == "" || len(raw) == 0 {
 		return
@@ -401,21 +511,46 @@ func normalizeURL(u string) string {
 	return strings.TrimRight(strings.TrimSpace(u), "/")
 }
 
-// providerFor loads the registry and returns the provider entry matching
-// baseURL. It never blocks on the network.
-func (r *Resolver) providerFor(baseURL string) (providerEntry, error) {
+// usableRegistry reports whether a parsed registry can answer lookups: at
+// least one model declares an api base URL. A cache written by a gogen that
+// fetched the v1 document (provider-level "api" URL, no per-model api) parses
+// into the same Go types but produces an empty index, so it must be
+// discarded and re-fetched instead of silently serving nothing until the TTL
+// expires — the upgrade path must not change behavior for up to six hours.
+func usableRegistry(reg registry) bool {
+	for _, p := range reg {
+		for _, m := range p.Models {
+			for _, api := range m.API {
+				if normalizeURL(api.BaseURL) != "" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// lookup resolves a (base URL, model ID) pair against the loaded registry. It
+// never blocks on the network: a cold registry returns an error while the
+// background fetch runs.
+func (r *Resolver) lookup(baseURL, modelID string) (modelEntry, string, error) {
 	if err := r.load(); err != nil {
-		return providerEntry{}, fmt.Errorf("loading model registry: %w", err)
+		return modelEntry{}, "", fmt.Errorf("loading model registry: %w", err)
 	}
 
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
-	provider, ok := r.byAPI[normalizeURL(baseURL)]
+	base := normalizeURL(baseURL)
+	models, ok := r.byBase[base]
 	if !ok {
-		return providerEntry{}, fmt.Errorf("no provider in models.dev registry matches base URL %q", baseURL)
+		return modelEntry{}, "", fmt.Errorf("no provider in models.dev registry matches base URL %q", baseURL)
 	}
-	return provider, nil
+	m, ok := models[modelID]
+	if !ok {
+		return modelEntry{}, r.baseProvider[base], fmt.Errorf("provider %q found, but no entry for model %q", r.baseProvider[base], modelID)
+	}
+	return m, r.baseProvider[base], nil
 }
 
 // Resolve returns context limit, pricing, accepted reasoning-effort values,
@@ -424,12 +559,50 @@ func (r *Resolver) providerFor(baseURL string) (providerEntry, error) {
 // separately (redundant map lookups). The efforts slice is a fresh copy;
 // like the returned *Cost, it must not be mutated by callers.
 func (r *Resolver) Resolve(baseURL, modelID string) (Limit, *Cost, []string, string, error) {
-	provider, err := r.providerFor(baseURL)
+	m, _, err := r.lookup(baseURL, modelID)
 	if err != nil {
 		return Limit{}, nil, nil, "", err
 	}
-	if m, ok := provider.Models[modelID]; ok {
-		return m.Limit, &m.Cost, m.ReasoningEfforts(), m.Description, nil
+	return m.Limit, m.cost(), m.ReasoningEfforts(), m.Description, nil
+}
+
+// Protocol returns the wire protocol a model MUST be served with when it
+// cannot be served over chat completions. known reports whether the registry
+// had an entry for (baseURL, modelID) at all — a known, chat-capable model
+// returns ("", true), while an unknown model returns ("", false) so callers
+// that try several endpoint spellings can move on to the next one.
+//
+// Automatic dialect detection deliberately never moves a chat-capable model
+// off the chat dialect — that is the historical, most exercised path — and
+// explicit configuration (a profile api or a per-model override) can pin any
+// protocol regardless. The protocol is chosen as recommended_api when it is
+// supported and listed, else the first supported protocol in preference
+// order.
+func (r *Resolver) Protocol(baseURL, modelID string) (protocol string, known bool) {
+	m, _, err := r.lookup(baseURL, modelID)
+	if err != nil {
+		return "", false
 	}
-	return Limit{}, nil, nil, "", fmt.Errorf("provider %q found, but no entry for model %q", provider.ID, modelID)
+	protocols := m.protocols()
+	for _, p := range protocols {
+		if p == "chat-completions" {
+			return "", true
+		}
+	}
+	if len(protocols) == 0 {
+		return "", true
+	}
+	return protocols[0], true
+}
+
+// ProviderID returns the models.dev provider ID that declared baseURL (first
+// in sorted order on a collision). Used for diagnostics and tests.
+func (r *Resolver) ProviderID(baseURL string) (string, bool) {
+	if err := r.load(); err != nil {
+		return "", false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	id, ok := r.baseProvider[normalizeURL(baseURL)]
+	return id, ok
 }

@@ -16,37 +16,51 @@ import (
 	"time"
 )
 
+// sampleRegistryJSON is a trimmed v2 registry: one provider per queryable
+// base URL, one model with graded reasoning effort and one without.
+const sampleRegistryJSON = `{
+  "opencode": {
+    "id": "opencode",
+    "models": {
+      "claude-opus-4-8": {
+        "id": "claude-opus-4-8",
+        "name": "Claude Opus 4.8",
+        "description": "Claude Opus 4.8",
+        "limit": {"context": 1000000, "output": 128000},
+        "capabilities": {"reasoning": {"effort": ["low", "medium", "high", "xhigh", "max"]}},
+        "cost": {"text": {"input": {"price": 2, "cache": {"read": 0.1}}, "output": {"price": 10}}},
+        "api": {"messages": {"base_url": "https://opencode.ai/zen/v1"}},
+        "recommended_api": "messages"
+      },
+      "dual-model": {
+        "id": "dual-model",
+        "limit": {"context": 64000, "output": 8000},
+        "api": {
+          "chat-completions": {"base_url": "https://opencode.ai/zen/v1"},
+          "responses": {"base_url": "https://opencode.ai/zen/v1"}
+        },
+        "recommended_api": "responses"
+      }
+    }
+  },
+  "opencode-go": {
+    "id": "opencode-go",
+    "models": {
+      "mimo-v2.5-pro": {
+        "id": "mimo-v2.5-pro",
+        "limit": {"context": 1048576, "output": 128000},
+        "api": {"chat-completions": {"base_url": "https://opencode.ai/zen/go/v1"}}
+      }
+    }
+  }
+}`
+
 func sampleRegistry() registry {
-	return registry{
-		"opencode": {
-			ID:  "opencode",
-			API: "https://opencode.ai/zen/v1",
-			Models: map[string]modelEntry{
-				"claude-opus-4-8": {
-					ID:          "claude-opus-4-8",
-					Name:        "Claude Opus 4.8",
-					Description: "Claude Opus 4.8",
-					Limit:       Limit{Context: 1000000, Output: 128000},
-					ReasoningOptions: []reasoningOption{
-						{Type: "effort", Values: []string{"low", "medium", "high", "xhigh", "max"}},
-					},
-				},
-			},
-		},
-		"opencode-go": {
-			ID:  "opencode-go",
-			API: "https://opencode.ai/zen/go/v1",
-			Models: map[string]modelEntry{
-				"mimo-v2.5-pro": {
-					ID:    "mimo-v2.5-pro",
-					Limit: Limit{Context: 1048576, Output: 128000},
-					ReasoningOptions: []reasoningOption{
-						{Type: "toggle"},
-					},
-				},
-			},
-		},
+	var reg registry
+	if err := json.Unmarshal([]byte(sampleRegistryJSON), &reg); err != nil {
+		panic(err)
 	}
+	return reg
 }
 
 func writeRegistry(t *testing.T, path string, reg registry) {
@@ -322,12 +336,83 @@ func TestResolveReasoningEfforts(t *testing.T) {
 	}
 }
 
+// TestLegacyV1CacheIsRefetched pins the upgrade path: a disk cache written by
+// a gogen that fetched the v1 document (provider-level api, no per-model api)
+// parses into the current types but yields no index. It must be treated as
+// unusable and replaced by a fetch, not served as an empty registry for the
+// whole cache TTL.
+func TestLegacyV1CacheIsRefetched(t *testing.T) {
+	v1Cache := `{"opencode":{"id":"opencode","api":"https://opencode.ai/zen/v1",
+	  "models":{"claude-opus-4-8":{"id":"claude-opus-4-8","limit":{"context":1000000}}}}}`
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write([]byte(sampleRegistryJSON))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	cache := filepath.Join(dir, "models.json")
+	if err := os.WriteFile(cache, []byte(v1Cache), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := NewResolver(cache)
+	r.url = srv.URL
+	r.client = &http.Client{Timeout: 2 * time.Second}
+
+	r.Warm()
+	waitSettled(t, r, &hits, 1, 5*time.Second)
+
+	lim, err := r.ResolveContextLimit("https://opencode.ai/zen/v1", "claude-opus-4-8")
+	if err != nil {
+		t.Fatalf("resolve after refetch: %v", err)
+	}
+	if lim.Context != 1000000 {
+		t.Fatalf("Context=%d, want 1000000", lim.Context)
+	}
+}
+
+// TestProtocol pins the conservative auto-detection policy: only a model that
+// CANNOT be served over chat completions is routed to another dialect; a
+// chat-capable model always reports "" so auto-detection never moves an
+// existing working model off the chat path.
+func TestProtocol(t *testing.T) {
+	r := NewResolver("")
+	r.mu.Lock()
+	r.setDataLocked(sampleRegistry())
+	r.mu.Unlock()
+
+	tests := []struct {
+		name      string
+		base      string
+		model     string
+		want      string
+		wantKnown bool
+	}{
+		{"non-chat model reports its dialect", "https://opencode.ai/zen/v1", "claude-opus-4-8", "messages", true},
+		{"chat-capable model keeps chat", "https://opencode.ai/zen/v1", "dual-model", "", true},
+		{"chat-only provider", "https://opencode.ai/zen/go/v1", "mimo-v2.5-pro", "", true},
+		{"unknown model", "https://opencode.ai/zen/v1", "nope", "", false},
+		{"unknown base URL", "https://example.com/v1", "claude-opus-4-8", "", false},
+	}
+	for _, tt := range tests {
+		tt := tt
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got, known := r.Protocol(tt.base, tt.model)
+			if got != tt.want || known != tt.wantKnown {
+				t.Fatalf("Protocol(%q, %q) = (%q, %v), want (%q, %v)", tt.base, tt.model, got, known, tt.want, tt.wantKnown)
+			}
+		})
+	}
+}
+
 // TestReasoningEffortsSkipsNullValues pins the JSON-null handling: models.dev
 // effort values arrays may contain null entries, which decode to "" and must
 // be skipped rather than surfaced as accepted values.
 func TestReasoningEffortsSkipsNullValues(t *testing.T) {
 	var m modelEntry
-	raw := `{"id":"x","reasoning_options":[{"type":"effort","values":["none",null,"low"]},{"type":"budget_tokens","min":1024,"max":64000}]}`
+	raw := `{"id":"x","capabilities":{"reasoning":{"effort":["none",null,"low"]}}}`
 	if err := json.Unmarshal([]byte(raw), &m); err != nil {
 		t.Fatal(err)
 	}
@@ -366,7 +451,7 @@ func TestSetCachePathClearsMemory(t *testing.T) {
 	if r.cachePath != newPath {
 		t.Fatalf("cachePath=%q, want %q", r.cachePath, newPath)
 	}
-	if r.data != nil || r.byAPI != nil || !r.fetchedAt.IsZero() {
+	if r.data != nil || r.byBase != nil || !r.fetchedAt.IsZero() {
 		t.Fatal("expected in-memory registry cleared for new project path")
 	}
 }
@@ -440,26 +525,10 @@ func TestSetCachePathConcurrentWithRefresh(t *testing.T) {
 	t.Fatal("background refresh did not quiesce")
 }
 
-// ResolveContextLimit and ProviderID are the test-only read surface, moved
-// out of resolver.go: production resolves everything it needs through the
-// single-lookup Resolve (and uses providerFor internally).
-
-// ResolveContextLimit returns the context window size (in tokens) for the
-// given model. It never blocks on the network. Returns an error if the
-// registry is not loaded yet or the provider/model is missing — callers fall
-// back to GOGEN_CONTEXT_LIMIT / heuristics.
+// ResolveContextLimit is a test-only shorthand for the limit half of Resolve.
 func (r *Resolver) ResolveContextLimit(baseURL, modelID string) (Limit, error) {
 	lim, _, _, _, err := r.Resolve(baseURL, modelID)
 	return lim, err
-}
-
-// ProviderID returns the models.dev provider ID matching a base URL, if any.
-func (r *Resolver) ProviderID(baseURL string) (string, bool) {
-	provider, err := r.providerFor(baseURL)
-	if err != nil {
-		return "", false
-	}
-	return provider.ID, true
 }
 
 // waitSettled waits until the resolver holds data, has no refresh in flight,
@@ -550,12 +619,12 @@ const servedRegistryJSON = `{
   "_meta": {"version": 7},
   "opencode": {
     "id": "opencode",
-    "api": "https://opencode.ai/zen/v1",
     "unknown_provider_field": {"keep": "me"},
     "models": {
       "claude-opus-4-8": {
         "id": "claude-opus-4-8",
         "limit": {"context": 1000000, "output": 128000},
+        "api": {"messages": {"base_url": "https://opencode.ai/zen/v1"}},
         "unknown_model_field": ["keep", "me"]
       }
     }
@@ -618,10 +687,10 @@ func TestStaleDiskCacheFetchesOnceAndStoresRawBytes(t *testing.T) {
 		t.Fatalf("got %+v, want context=1000000 output=128000", lim)
 	}
 
-	// Providers without an "api" field are skipped when building the byAPI
-	// index (they must never resolve for an empty base URL).
+	// A provider/model without an api base URL is never indexed under the
+	// empty base URL.
 	if _, ok := r.ProviderID(""); ok {
-		t.Fatal("api-less provider was indexed under an empty base URL")
+		t.Fatal("provider without an api base URL was indexed under an empty base URL")
 	}
 }
 
