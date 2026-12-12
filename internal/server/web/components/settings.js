@@ -348,9 +348,67 @@ export function sendFeatureConfig(fields) {
 // Derived from the schema (components/settings-schema.js): every
 // server-backed runtime control, in schema order. Adding a runtime setting
 // is one schema entry — no second id/field list to keep in sync here.
-const RUNTIME_CONTROLS = SETTINGS_SCHEMA
-    .filter((e) => e.storage === 'server' && e.channel === 'runtime')
-    .map((e) => ({ id: e.id, field: e.field, prop: e.prop }));
+const RUNTIME_CONTROLS = SETTINGS_SCHEMA.filter((e) => e.storage === 'server' && e.channel === 'runtime');
+const contextBudgets = RUNTIME_CONTROLS.filter((e) => e.pin || e.field === 'contextLimit').map((e) => ({
+    el: document.getElementById(e.id),
+    pin: e.pin && document.getElementById('pin-' + e.pin),
+    key: e.pin,
+}));
+const management = document.getElementById('context-management-select');
+const contextNote = document.getElementById('context-overrides');
+
+// The window is pinned by a positive value. The other five budgets use
+// explicit pins so choosing a saved default (including zero) still counts.
+function refreshContextControls(csv) {
+    const keys = csv === undefined ? null : new Set(csv.split(',').map((key) => key.trim()));
+    for (const { el, pin, key } of contextBudgets) {
+        if (pin) {
+            if (keys) pin.checked = keys.has(key);
+            pin.hidden = management.value !== 'custom';
+        }
+        el.closest('.setting-row').hidden = management.value === 'auto';
+        el.disabled = management.value === 'auto' || !!(pin && management.value === 'custom' && !pin.checked);
+        el.hidden = el.disabled;
+    }
+    refreshContextAdvice();
+}
+
+export function refreshContextAdvice() {
+    const data = deps?.getContext?.() || {};
+    const mode = management.value;
+    const parts = [mode === 'auto'
+        ? 'Detect the model window and adapt all budgets. Saved limits and pins are ignored.'
+        : mode === 'custom'
+            ? 'A positive limit pins the window. Check budgets to pin their saved values; the rest adapt.'
+            : 'Use all saved budgets, including zeros. Only a zero limit detects the window.'];
+    const limit = mode === 'auto' ? 0 : Number(document.getElementById('context-limit-input').value);
+    const reported = data.reportedLimit;
+    if (reported && limit && reported !== limit) {
+        parts.push(`Pinned: ${limit.toLocaleString()} tokens. Server reports ${reported.toLocaleString()}.`);
+    }
+    if (data.contextHint) parts.push(data.contextHint);
+    else {
+        const reserve = document.getElementById('compact-reserve-input');
+        const windowSize = limit || reported || data.contextLimit || data.provisionalLimit;
+        if (!reserve.disabled && windowSize && Number(reserve.value) >= windowSize) {
+            parts.push('Reduce the reserve to leave room for input.');
+        }
+        const threshold = document.getElementById('compact-threshold-input');
+        if (!threshold.disabled && threshold.value === '0') parts.push('Automatic compaction is off; long chats may fill the window.');
+    }
+    const text = parts.join(' ');
+    if (contextNote.textContent !== text) contextNote.textContent = text;
+}
+
+for (const { pin } of contextBudgets) {
+    if (!pin) continue;
+    pin.addEventListener('change', () => {
+        refreshContextControls();
+        const value = contextBudgets.filter((e) => e.pin?.checked).map((e) => e.key).join(',');
+        sendRuntimeConfig({ contextOverrides: { prop: 'contextOverrides', value } });
+    });
+}
+refreshContextControls('');
 
 // Sends one or more runtime-config changes: { field: {prop, value} }.
 export function sendRuntimeConfig(changes) {
@@ -366,12 +424,16 @@ export function sendRuntimeConfig(changes) {
 }
 
 function wireRuntimeControl(ctrl) {
+    if (ctrl.type === 'overrides') return;
     const el = document.getElementById(ctrl.id);
     if (!el) return;
     // Track the draft lifecycle so a config push cannot eat an in-progress
     // edit (see holdsDraft).
     trackDraft(el);
     el.addEventListener('change', () => {
+        if (el.disabled) return;
+        if (ctrl.field === 'contextManagement') refreshContextControls();
+        if (ctrl.pin || ctrl.field === 'contextLimit') refreshContextAdvice();
         if (ctrl.field === 'codeIndexProvider') refreshEmbeddingModels();
         if (ctrl.field === 'codeIndexRerankProvider') refreshRerankModels();
         let value = el.value;
@@ -506,9 +568,14 @@ export function refreshEmbeddingModels() {
 // restart banner. Values not present in the push are left as-is.
 export function applyRuntimeSettings(data) {
     for (const ctrl of RUNTIME_CONTROLS) {
+        if (ctrl.type === 'overrides') continue;
         const el = document.getElementById(ctrl.id);
         if (!el) continue;
-        const v = data[ctrl.prop || ctrl.field];
+        let v = data[ctrl.prop || ctrl.field];
+        // Legacy configs have no management mode. Zero budgets may be
+        // omitted by the wire encoder, including a cleared window pin.
+        if (ctrl.field === 'contextManagement') v = v || 'manual';
+        if (ctrl.pin || ctrl.field === 'contextLimit') v ??= ctrl.type === 'number' ? 0 : 'off';
         // An empty provider is omitted from the push. The dropdown's blank
         // choice is that empty value, so a missing field means the code index is off.
         if (ctrl.field === 'codeIndexProvider' && el.tagName === 'SELECT') {
@@ -552,6 +619,7 @@ export function applyRuntimeSettings(data) {
             el.value = String(v);
         }
     }
+    refreshContextControls(data.contextOverrides || '');
     const searchKeyEl = document.getElementById('web-search-api-key-input');
     if (searchKeyEl) searchKeyEl.placeholder = data.webSearchApiKeySet ? 'API key (blank keeps stored)' : 'API key';
     const authTokenEl = document.getElementById('web-auth-token-input');

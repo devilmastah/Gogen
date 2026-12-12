@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"gogen/internal/agent"
+	"gogen/internal/codeindex"
 	"gogen/internal/config"
 	"gogen/internal/contextmgr"
 	"gogen/internal/onoff"
@@ -35,16 +36,16 @@ type fieldSpec struct {
 	fromMsg   func(m *WSMessage) any
 	normalize func(v any) (any, string)
 	// applyLive pushes the value to the live runtime target (executor,
-	// process globals, per-session context managers, session store) after
-	// the overlay swap. Nil = restart-staged or overlay-only.
+	// process globals, session store) after the overlay swap. Context
+	// settings are merged together via setContext before this callback.
 	applyLive func(s *Server, r *config.Config)
 	// project renders the value into a server→client config push
 	// (decorateConfig); msgGet reads it back (tests). Nil = not pushed
 	// directly (e.g. provider-profile fields, projected via providerEntries).
 	project func(r *config.Config, m *WSMessage)
 	msgGet  func(m *WSMessage) any
-	// setContext copies the value into a per-session context-manager
-	// Settings (applyContextSettingsToAll). Nil = not a context setting.
+	// setContext merges an ordinary setting into each live manager.
+	// contextLimit uses a dedicated setter to distinguish an explicit pin.
 	setContext func(next *contextmgr.Settings, r *config.Config)
 	// restartDisplay is the config-key name shown in the "restart to take
 	// effect" notice/banner (empty = applies live or overlay-only).
@@ -173,16 +174,6 @@ func promptNormalize(name string, def func() string) func(any) (any, string) {
 	}
 }
 
-// contextApplyLive returns the applyLive closure for a context-manager
-// field: it sweeps every live session's context manager, merging ONLY this
-// field (see applyContextField for why the copy closure is passed in
-// instead of looked up in the registry).
-func contextApplyLive(copy func(next *contextmgr.Settings, r *config.Config)) func(s *Server, r *config.Config) {
-	return func(s *Server, r *config.Config) {
-		s.applyContextField(r, copy)
-	}
-}
-
 // configFields is the runtime-config field registry: every option the
 // settings modal can set (client-settable: fromMsg non-nil) plus
 // the overlay-only provider-profile fields the persistence projection must
@@ -270,12 +261,53 @@ func buildConfigFields() map[string]fieldSpec {
 
 	// --- context management ---------------------------------------------
 	{
+		f := strSpec("contextManagement",
+			func(r *config.Config) *string { return &r.ContextManagement },
+			func(m *WSMessage) *string { return &m.ContextManagement })
+		f.normalize = enumNormalize("contextManagement", config.ContextManagementAuto, config.ContextManagementCustom, config.ContextManagementManual)
+		f.project = func(r *config.Config, m *WSMessage) {
+			m.ContextManagement = r.ContextManagement
+			if m.ContextManagement == "" {
+				m.ContextManagement = config.ContextManagementManual // legacy config; don't rewrite the overlay
+			}
+		}
+		f.setContext = func(next *contextmgr.Settings, r *config.Config) { next.ContextManagement = r.ContextManagement }
+		f.applyLive = (*Server).applyToolOutputCap
+		f.sample = config.ContextManagementCustom
+		add(f)
+	}
+
+	{
+		f := strSpec("contextOverrides",
+			func(r *config.Config) *string { return &r.ContextOverrides },
+			func(m *WSMessage) *string { return &m.ContextOverrides })
+		f.normalize = func(v any) (any, string) {
+			keys, err := config.NormalizeContextOverrides(v.(string))
+			if err != nil {
+				return nil, "Error: " + err.Error()
+			}
+			return keys, ""
+		}
+		f.setContext = func(next *contextmgr.Settings, r *config.Config) { next.ContextOverrides = r.ContextOverrides }
+		f.applyLive = (*Server).applyToolOutputCap
+		f.sample = "compact_threshold,smart_compact"
+		add(f)
+	}
+
+	{
 		f := intSpec("contextLimit",
 			func(r *config.Config) *int { return &r.ContextLimit },
 			func(m *WSMessage) *int { return &m.ContextLimitConfig })
 		f.normalize = nonNegInt("contextLimit")
-		f.setContext = func(next *contextmgr.Settings, r *config.Config) { next.ContextLimit = r.ContextLimit }
-		f.applyLive = contextApplyLive(f.setContext)
+		f.applyLive = func(s *Server, r *config.Config) {
+			// An explicit save pins even when the number matches the detected
+			// window. A zero clears the pin; never feed a detected limit back.
+			for _, rt := range s.registry.runtimes() {
+				if mgr := rt.agent.Context; mgr != nil {
+					mgr.SetConfiguredLimit(r.ContextLimit)
+				}
+			}
+		}
 		f.sample = 20000
 		add(f)
 	}
@@ -298,7 +330,6 @@ func buildConfigFields() map[string]fieldSpec {
 			setContext: func(next *contextmgr.Settings, r *config.Config) { next.CompactThreshold = r.CompactThreshold },
 			sample:     0.5,
 		}
-		f.applyLive = contextApplyLive(f.setContext)
 		add(f)
 	}
 
@@ -310,7 +341,6 @@ func buildConfigFields() map[string]fieldSpec {
 		f.setContext = func(next *contextmgr.Settings, r *config.Config) {
 			next.CompactKeepRecentMessages = r.CompactKeepRecentMessages
 		}
-		f.applyLive = contextApplyLive(f.setContext)
 		f.sample = 3
 		add(f)
 	}
@@ -321,13 +351,7 @@ func buildConfigFields() map[string]fieldSpec {
 			func(m *WSMessage) *int { return &m.MaxToolResultBytes })
 		f.normalize = nonNegInt("maxToolResultBytes")
 		f.setContext = func(next *contextmgr.Settings, r *config.Config) { next.MaxToolResultBytes = r.MaxToolResultBytes }
-		copyContext := f.setContext // capture the value: f is reused for later fields
-		f.applyLive = func(s *Server, r *config.Config) {
-			s.applyContextField(r, copyContext)
-			// The executor bounds in-memory command output at the same cap the
-			// context managers apply to tool results (0 = no cap, pass-through).
-			s.ws.Exec.SetMaxToolOutputBytes(r.MaxToolResultBytes)
-		}
+		f.applyLive = (*Server).applyToolOutputCap
 		f.sample = 65536
 		add(f)
 	}
@@ -354,7 +378,6 @@ func buildConfigFields() map[string]fieldSpec {
 			func(m *WSMessage) *int { return &m.CompactReserveTokens })
 		f.normalize = nonNegInt("compactReserveTokens")
 		f.setContext = func(next *contextmgr.Settings, r *config.Config) { next.CompactReserveTokens = r.CompactReserveTokens }
-		f.applyLive = contextApplyLive(f.setContext)
 		f.sample = 1000
 		add(f)
 	}
@@ -365,7 +388,6 @@ func buildConfigFields() map[string]fieldSpec {
 			func(m *WSMessage) *string { return &m.CompactLastResort })
 		f.normalize = enumNormalize("compactLastResort", "condense", "error")
 		f.setContext = func(next *contextmgr.Settings, r *config.Config) { next.CompactLastResort = r.CompactLastResort }
-		f.applyLive = contextApplyLive(f.setContext)
 		f.sample = "error"
 		add(f)
 	}
@@ -376,20 +398,17 @@ func buildConfigFields() map[string]fieldSpec {
 			func(m *WSMessage) *string { return &m.SmartCompact })
 		f.normalize = onOffNormalize("smartCompact")
 		f.setContext = func(next *contextmgr.Settings, r *config.Config) { next.SmartCompact = onoff.Enabled(r.SmartCompact) }
-		f.applyLive = contextApplyLive(f.setContext)
 		f.sample = "on"
 		add(f)
 	}
 
-	// The system prompt reads the mode from each session's context manager,
-	// so the live update reaches the prompt and the compaction layout together.
+	// A live summary-style change applies at the next compaction.
 	{
 		f := strSpec("contextMode",
 			func(r *config.Config) *string { return &r.ContextMode },
 			func(m *WSMessage) *string { return &m.ContextMode })
 		f.normalize = enumNormalize("contextMode", config.DefaultContextMode, config.ContextModeDeepDive)
 		f.setContext = func(next *contextmgr.Settings, r *config.Config) { next.DeepDive = r.DeepDiveContext() }
-		f.applyLive = contextApplyLive(f.setContext)
 		f.sample = config.ContextModeDeepDive
 		add(f)
 	}
@@ -1102,6 +1121,20 @@ func buildConfigFields() map[string]fieldSpec {
 		},
 		sample: 4,
 	})
+	{
+		f := intSpec("codeIndexEmbedTokens",
+			func(r *config.Config) *int { return &r.CodeIndexEmbedTokens },
+			func(m *WSMessage) *int { return &m.CodeIndexEmbedTokens })
+		f.get = func(r *config.Config) any { return r.CodeIndexEmbedTokenLimit() }
+		f.set = func(r *config.Config, v any) {
+			r.CodeIndexEmbedTokens = codeindex.EmbedTokenLimit(v.(int))
+		}
+		f.project = func(r *config.Config, m *WSMessage) {
+			m.CodeIndexEmbedTokens = r.CodeIndexEmbedTokenLimit()
+		}
+		f.sample = 4096
+		add(f)
+	}
 	add(fieldSpec{
 		name: "codeIndexWatch",
 		get: func(r *config.Config) any {

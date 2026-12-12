@@ -332,6 +332,12 @@ type WSMessage struct {
 	// empty means unknown. Shown as a hover tooltip in the client.
 	ModelDescription string `json:"modelDescription,omitempty"`
 	ContextLimit     int    `json:"contextLimit,omitempty"`
+	ProvisionalLimit int    `json:"provisionalLimit,omitempty"` // estimate only; mutually exclusive with contextLimit
+	ReportedLimit    int    `json:"reportedLimit,omitempty"`    // provider's window, even when overridden
+	ContextSource    string `json:"contextSource,omitempty"`
+	ContextHint      string `json:"contextHint,omitempty"`
+	UsageSource      string `json:"usageSource,omitempty"`
+	ReserveTokens    int    `json:"reserveTokens"` // zero is meaningful in manual and custom modes
 	// UsedTokens is always emitted (no omitempty): 0 is meaningful
 	// (fresh session, nothing counted yet) and lets clients distinguish
 	// "0 used" from "no context data at all".
@@ -487,6 +493,7 @@ type WSMessage struct {
 	CodeIndexModel        string `json:"codeIndexModel,omitempty"`
 	CodeIndexChunkLines   int    `json:"codeIndexChunkLines,omitempty"`
 	CodeIndexChunkOverlap *int   `json:"codeIndexChunkOverlap,omitempty"`
+	CodeIndexEmbedTokens  int    `json:"codeIndexEmbedTokens,omitempty"`
 	// CodeIndexWatch is "on" or "off". Empty and unknown are on; the server
 	// projects the effective value so the settings select is never blank.
 	CodeIndexWatch string `json:"codeIndexWatch,omitempty"`
@@ -535,6 +542,8 @@ type WSMessage struct {
 	CommandApproval           string  `json:"commandApproval,omitempty"`
 	CommandSandbox            string  `json:"commandSandbox,omitempty"`
 	CommandIdleTimeoutSecs    int     `json:"commandIdleTimeoutSecs,omitempty"`
+	ContextManagement         string  `json:"contextManagement,omitempty"` // auto | custom | manual
+	ContextOverrides          string  `json:"contextOverrides,omitempty"`  // CSV of pinned budget keys
 	ContextLimitConfig        int     `json:"contextLimitConfig,omitempty"` // 0 = auto (provider resolution)
 	CompactThreshold          float64 `json:"compactThreshold,omitempty"`
 	CompactKeepRecentMessages int     `json:"compactKeepRecentMessages,omitempty"`
@@ -725,14 +734,21 @@ type WSMessage struct {
 
 func applyContextStats(msg *WSMessage, stats agent.TurnContext, accum *agent.UsageAccumulator) {
 	snap := stats.Snapshot
-	// An unresolved limit is the snapshot's 128k display fallback, not the
-	// model's window: omit contextLimit to keep the wire contract
-	// (absent = unknown), so clients can show their own best estimate
-	// (the model list's per-model limit) instead of a wrong-but-plausible
-	// number. The first resolved message (turn start, model switch,
-	// session restore) carries the real value and overwrites it.
-	if snap.Limit > 0 && snap.LimitResolved {
-		msg.ContextLimit = snap.Limit
+	msg.ContextSource = snap.ContextSource
+	msg.ContextHint = snap.ContextHint
+	msg.ReportedLimit = snap.ReportedLimit
+	msg.UsageSource = snap.UsageSource
+	msg.ReserveTokens = snap.ReserveTokens
+	// Preserve the legacy contract (absent contextLimit = unknown).
+	// A provisional budget is useful to newer clients but isn't a serving window.
+	msg.ContextLimit, msg.ProvisionalLimit, msg.UsedPercent = 0, 0, 0
+	if snap.Limit > 0 {
+		if snap.LimitResolved {
+			msg.ContextLimit = snap.Limit
+			msg.UsedPercent = snap.Percent
+		} else {
+			msg.ProvisionalLimit = snap.Limit
+		}
 	}
 	// Always report the used count (0 for a fresh session) so clients can
 	// distinguish "0 used" from "no context data at all" — the web badge
@@ -752,9 +768,6 @@ func applyContextStats(msg *WSMessage, stats agent.TurnContext, accum *agent.Usa
 	msg.UsedSource = "estimated"
 	if stats.LastUsage != nil && stats.LastUsage.PromptTokens > 0 {
 		msg.UsedSource = "api"
-	}
-	if msg.ContextLimit > 0 {
-		msg.UsedPercent = snap.Percent
 	}
 	if accum != nil {
 		msg.TotalPromptTokens = accum.TotalPromptTokens

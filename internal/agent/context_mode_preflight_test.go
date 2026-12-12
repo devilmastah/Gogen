@@ -234,8 +234,8 @@ func TestPreflightCancelSkipsLastResort(t *testing.T) {
 func TestPreflightOversizedToolResultKeepsRequest(t *testing.T) {
 	a, ctxMgr, _ := newEmergencyTestAgent(t, false)
 	a.SetDeepDive(true)
-	request := strings.Repeat("x", 12000)
-	toolBody := strings.Repeat("y", 160000)
+	request := textOfTokens(t, 3500)
+	toolBody := textOfTokens(t, 10500)
 	a.appendMessage(llm.Message{Role: "user", Content: "hello"})
 	a.appendMessage(llm.Message{Role: "assistant", Content: strings.Repeat("w", 4000)})
 	a.appendMessage(llm.Message{Role: "user", Content: request})
@@ -244,7 +244,7 @@ func TestPreflightOversizedToolResultKeepsRequest(t *testing.T) {
 	a.appendMessage(llm.Message{Role: "tool", ToolCallID: "call_1", Content: toolBody})
 	_ = a.ContextStats(context.Background())
 	view := a.rebuildView()
-	if a.outgoingViewEstimate(view) < ctxMgr.ContextLimit() {
+	if a.outgoingViewEstimate(view) < ctxMgr.RequestLimit() {
 		t.Fatal("test setup: estimate under the window")
 	}
 
@@ -267,8 +267,8 @@ func TestPreflightOversizedToolResultKeepsRequest(t *testing.T) {
 	if !found {
 		t.Fatal("the tool result was not condensed")
 	}
-	if est := a.outgoingViewEstimate(out); est >= ctxMgr.ContextLimit() {
-		t.Fatalf("estimate %d still over the window %d", est, ctxMgr.ContextLimit())
+	if est := a.outgoingViewEstimate(out); est >= ctxMgr.RequestLimit() {
+		t.Fatalf("estimate %d still over the input budget %d", est, ctxMgr.RequestLimit())
 	}
 }
 
@@ -279,8 +279,8 @@ func TestPreflightOversizedToolResultKeepsRequest(t *testing.T) {
 func TestPreflightSummarizedRegionsCondenseToolResult(t *testing.T) {
 	a, ctxMgr, _ := newEmergencyTestAgent(t, false)
 	a.SetDeepDive(true)
-	request := strings.Repeat("x", 12000)
-	toolBody := strings.Repeat("y", 160000)
+	request := textOfTokens(t, 3500)
+	toolBody := textOfTokens(t, 10500)
 	a.appendMessage(llm.Message{Role: "user", Content: "hello"})
 	a.appendMessage(llm.Message{Role: "assistant", Content: contextmgr.SummaryPrefix + "earlier"})
 	a.appendMessage(llm.Message{Role: "user", Content: request})
@@ -289,7 +289,7 @@ func TestPreflightSummarizedRegionsCondenseToolResult(t *testing.T) {
 	a.appendMessage(llm.Message{Role: "tool", ToolCallID: "call_1", Content: toolBody})
 	_ = a.ContextStats(context.Background())
 	view := a.rebuildView()
-	if a.outgoingViewEstimate(view) < ctxMgr.ContextLimit() {
+	if a.outgoingViewEstimate(view) < ctxMgr.RequestLimit() {
 		t.Fatal("test setup: estimate under the window")
 	}
 
@@ -309,8 +309,8 @@ func TestPreflightSummarizedRegionsCondenseToolResult(t *testing.T) {
 	if !found {
 		t.Fatal("the tool result was not condensed")
 	}
-	if est := a.outgoingViewEstimate(out); est >= ctxMgr.ContextLimit() {
-		t.Fatalf("estimate %d still over the window %d", est, ctxMgr.ContextLimit())
+	if est := a.outgoingViewEstimate(out); est >= ctxMgr.RequestLimit() {
+		t.Fatalf("estimate %d still over the input budget %d", est, ctxMgr.RequestLimit())
 	}
 }
 
@@ -486,7 +486,8 @@ func TestPreflightSmallerMessageKeepsRequest(t *testing.T) {
 	a.appendMessage(llm.Message{Role: "tool", ToolCallID: "call_1", Content: toolBody})
 	_ = a.ContextStats(context.Background())
 	view := a.rebuildView()
-	limit := ctxMgr.ContextLimit()
+	setLimitOverEstimate(t, a, ctxMgr, 1000)
+	limit := ctxMgr.RequestLimit()
 	total := a.outgoingViewEstimate(view)
 	if total < limit {
 		t.Fatal("test setup: estimate under the window")
@@ -588,7 +589,8 @@ func TestPreflightOversizedSummaryKeepsRequest(t *testing.T) {
 	a.appendMessage(llm.Message{Role: "tool", ToolCallID: "call_1", Content: toolBody})
 	_ = a.ContextStats(context.Background())
 	view := a.rebuildView()
-	limit := ctxMgr.ContextLimit()
+	setLimitOverEstimate(t, a, ctxMgr, 1000)
+	limit := ctxMgr.RequestLimit()
 	if a.outgoingViewEstimate(view) < limit {
 		t.Fatal("test setup: estimate under the window")
 	}

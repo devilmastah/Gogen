@@ -88,6 +88,44 @@ func TestContextStatsUsesAPIBaseline(t *testing.T) {
 	}
 }
 
+func TestProviderBaselineRecomputesPressureAndResetsOnEndpointChange(t *testing.T) {
+	provider := &statsStubProvider{limit: 100000}
+	mgr := contextmgr.NewManager(provider, contextmgr.Settings{CompactThreshold: 0.85})
+	a := NewAgent(provider, &Executor{WorkingDir: "."}, mgr)
+	mgr.EnsureContextLimit(t.Context())
+	a.appendMessage(llm.Message{Role: "user", Content: "hello"})
+	check := func(source string, warn, near bool) {
+		t.Helper()
+		snap := a.ContextStats(t.Context()).Snapshot
+		if snap.UsageSource != source || snap.WarnNearCompact != warn || snap.NearCompact != near {
+			t.Fatalf("want %s warning=%t near=%t, got %+v", source, warn, near, snap)
+		}
+	}
+	check("estimate", false, false)
+	a.recordTurnUsage(&llm.Usage{PromptTokens: mgr.CompactBudget() - 1})
+	check("provider", true, false)
+	a.appendMessage(llm.Message{Role: "assistant", Content: "enough to cross"})
+	check("provider", true, true)
+	a.recordTurnUsage(&llm.Usage{PromptTokens: 100})
+	check("provider", false, false)
+	mgr.UpdateSettingsFunc(func(s contextmgr.Settings) contextmgr.Settings {
+		s.CompactThreshold = 0
+		return s
+	})
+	a.recordTurnUsage(&llm.Usage{PromptTokens: 95000})
+	check("provider", false, false)
+	a.InvalidateProviderContext()
+	check("estimate", false, false)
+	if mgr.ResolvedContextLimit() != 0 {
+		t.Fatal("old window survived endpoint change")
+	}
+	provider.limit = 8192
+	mgr.EnsureContextLimit(t.Context())
+	if got := mgr.BudgetLimit(); got != 8192 {
+		t.Fatalf("new endpoint window = %d, want 8192", got)
+	}
+}
+
 // TestContextStatsAPIBaselineWithExtraMessages verifies that when messages
 // are appended after the API baseline was recorded, Snapshot.Used equals
 // the API's PromptTokens plus a local estimate for the new messages.
@@ -154,6 +192,56 @@ func TestFormatContextBrief(t *testing.T) {
 	}
 	if !strings.Contains(line, "30k cached") {
 		t.Fatalf("expected cached tokens: %q", line)
+	}
+}
+
+func TestFormatContextDetailWindowAndUsage(t *testing.T) {
+	out := FormatContextDetail(TurnContext{
+		PromptTokens:     900,
+		CompletionTokens: 50,
+		Snapshot: contextmgr.ContextSnapshot{
+			Used:          900,
+			Limit:         10000,
+			Percent:       0.09,
+			ContextSource: "manual",
+			UsageSource:   "provider",
+			ReserveTokens: 2048,
+			ContextHint:   "The reserve consumes the compaction budget. Reduce it or raise the threshold.",
+			CompactAt:     8500,
+			MessageCount:  3,
+		},
+	})
+	for _, want := range []string{
+		"Context (estimated)",
+		"Used:     900 / 10k",
+		"Window:   manual · 2048 reserved",
+		"Usage:    provider + estimated additions",
+		"The reserve consumes the compaction budget",
+		"Compact:  auto at 8.5k",
+		"Messages: 3",
+		"Last turn: 900 in / 50 out",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q in:\n%s", want, out)
+		}
+	}
+
+	local := FormatContextDetail(TurnContext{
+		Snapshot: contextmgr.ContextSnapshot{
+			Used:            100,
+			Limit:           1000,
+			ContextSource:   "fallback",
+			UsageSource:     "estimate",
+			ReserveTokens:   128,
+			MessageCount:    1,
+			CompactDisabled: true,
+		},
+	})
+	if !strings.Contains(local, "Usage:    local estimate") {
+		t.Fatalf("estimate usage line missing:\n%s", local)
+	}
+	if !strings.Contains(local, "Compact:  off") {
+		t.Fatalf("disabled compact line missing:\n%s", local)
 	}
 }
 

@@ -43,7 +43,8 @@ func fillMessagesTo(t *testing.T, a *Agent, target int) int {
 // whether the overhead (system prompt + tool definitions) is counted:
 //   - baseline absent (post-compaction / post-restore / first turn): added
 //   - baseline fresh (provider prompt_tokens): NOT added (double-count trap)
-//   - the same rules apply on the !complete fallback path
+//   - incomplete counts: compare the independent local wire estimate
+//     with the provider total (never add the overhead to the latter)
 func TestShouldCompactOverheadAccounting(t *testing.T) {
 	a, ctxMgr := newOverheadTestAgent(t)
 
@@ -97,12 +98,12 @@ func TestShouldCompactOverheadAccounting(t *testing.T) {
 			want: true,
 		},
 		{
-			name: "baseline fresh, !complete fallback: overhead NOT added again",
+			name: "baseline fresh, !complete fallback: local estimate includes overhead",
 			setup: func() {
 				a.replaceMessages(a.Messages) // clears the counts cache
 				a.recordTurnUsage(&llm.Usage{PromptTokens: budget - 1, CompletionTokens: 10})
 			},
-			want: false,
+			want: true,
 		},
 	}
 	for _, tc := range tests {

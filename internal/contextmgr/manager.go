@@ -105,6 +105,9 @@ Summarize everything after the first user message in the transcript above. The f
 
 ` + summaryClosing
 
+// Guidance for summarization requests only, never for ordinary chat turns.
+const deepDiveConstraints = `- Still-applicable user constraints, including exclusions, exact limits and decisions. Respect later corrections; do not revive superseded instructions.`
+
 // sessionSummaryInstruction is the deep-dive session summary. The transcript
 // is the pre-head, the preserved head, and the messages between that head
 // and the current request. The head is the first real request. A job
@@ -117,6 +120,7 @@ const sessionSummaryInstruction = summaryOpening + `
 Summarize the messages after the preserved head in the transcript above. The head is the first real user request. Job notices, subagent notices, and read_image captions before that head are preserved with it and must not become the cut point. The head and everything before it are excluded from this summary.
 
 ` + summaryPreserveList + `
+` + deepDiveConstraints + `
 
 ` + summaryClosing
 
@@ -131,10 +135,12 @@ Summarize the messages after the preserved head in the transcript above. The hea
 const progressSummaryInstruction = summaryOpening + `
 
 Summarize the work done on the current request so far — the messages after that request in the transcript above. The current request and everything before it are kept as context and excluded from this summary. Job notices, subagent notices, and read_image captions that appear after the request are part of the work to recap; they are not a new request and must not become the cut point.
+Standalone acknowledgments and requests to continue are part of the work, not a new cut point. Retain any decision they confirmed.
 
 Preserve:
 ` + summaryWorkBullets + `
 - What is done for the current request and what remains
+` + deepDiveConstraints + `
 
 ` + summaryClosing
 
@@ -148,6 +154,8 @@ Output only the recap text — no preamble, no markdown headings, no dialogue.`
 
 // Settings controls context window management.
 type Settings struct {
+	ContextManagement         string
+	ContextOverrides          string
 	ContextLimit              int
 	CompactThreshold          float64
 	CompactKeepRecentMessages int
@@ -168,7 +176,7 @@ type Settings struct {
 	// happens, but nothing is summarized and the cut ends the turn with a
 	// note (compact_threshold 0 means "never compact automatically").
 	SmartCompact bool
-	// DeepDive (context_mode: deep_dive) keeps the latest user request
+	// DeepDive (context_mode: deep_dive) keeps the latest substantive request
 	// verbatim through compaction: first user message, summary of what came
 	// before the request, the request, a progress summary of the work since,
 	// then the recent tail. Off keeps the single-summary layout.
@@ -194,6 +202,8 @@ func SettingsFromConfig(c *config.Config) Settings {
 		return DefaultSettings()
 	}
 	return Settings{
+		ContextManagement:         c.ContextManagement,
+		ContextOverrides:          c.ContextOverrides,
 		ContextLimit:              c.ContextLimit,
 		CompactThreshold:          c.CompactThreshold,
 		CompactKeepRecentMessages: c.CompactKeepRecentMessages,
@@ -219,7 +229,12 @@ type Manager struct {
 	requireSummaryShrink bool
 	mu                   sync.RWMutex
 	limitResolved        bool
-	manualContextLimit   int
+	configuredLimit      int // retained, but ignored in Auto
+	reportedLimit        int // raw advertisement, diagnostic only when pinned
+	selfHosted           bool
+	limitSource          string
+	limitEpoch           uint64
+	recheckedAfterLoad   bool
 	// lastLimitAttempt is when the last probe FAILED to resolve the window.
 	// EnsureContextLimit throttles retries to limitRetryInterval so an
 	// unresolvable model (no provider n_ctx, no models.dev entry) does not
@@ -231,20 +246,15 @@ type Manager struct {
 
 func NewManager(provider llm.LLMProvider, settings Settings) *Manager {
 	settings = normalizeSettings(settings)
-	manual := 0
-	if settings.ContextLimit > 0 {
-		manual = settings.ContextLimit
-	}
-	return &Manager{
+	m := &Manager{
 		Settings:             settings,
 		Provider:             provider,
 		minMiddleTokens:      defaultMinMiddleTokens,
 		requireSummaryShrink: true,
-		manualContextLimit:   manual,
-		// A manually configured limit is resolved by construction (same
-		// semantics as UpdateSettings): it needs no provider probe.
-		limitResolved: settings.ContextLimit > 0,
+		configuredLimit:      max(0, settings.ContextLimit),
 	}
+	m.resetLimitLocked()
+	return m
 }
 
 // limitRetryInterval throttles re-probes of an unresolved context window
@@ -329,19 +339,16 @@ func (m *Manager) UpdateSettingsFunc(fn func(Settings) Settings) {
 // manual/resolved state when the value changed. Caller holds m.mu.
 func (m *Manager) applySettingsLocked(next Settings) {
 	limitChanged := next.ContextLimit != m.Settings.ContextLimit
+	wasPinned := m.pinnedLocked()
 	m.Settings = next
-	if !limitChanged {
-		return
+	if limitChanged {
+		m.configuredLimit = max(0, next.ContextLimit)
 	}
-	m.manualContextLimit = 0
-	// A manual limit is resolved by construction; 0 returns to provider
-	// resolution (EnsureContextLimit re-probes on the next turn).
-	m.limitResolved = next.ContextLimit > 0
-	// An explicitly changed limit re-derives the state: drop any retry
-	// throttle left by the previous (failed) resolution.
-	m.lastLimitAttempt = time.Time{}
-	if next.ContextLimit > 0 {
-		m.manualContextLimit = next.ContextLimit
+	if limitChanged || wasPinned != m.pinnedLocked() {
+		m.resetLimitLocked()
+	} else if m.selfHosted && (m.limitSource == "catalog" || m.limitSource == "registry") {
+		// A mode change can make the same advertisement provisional.
+		m.applyReportedLimitLocked()
 	}
 }
 
@@ -357,85 +364,91 @@ func (m *Manager) SettingsSnapshot() Settings {
 // Provider I/O runs without holding m.mu so Snapshot/ContextStats are not stalled
 // behind a slow /v1/models call.
 func (m *Manager) RefreshAfterModelChange(ctx context.Context) {
+	m.InvalidateContextLimit()
+	m.EnsureContextLimit(ctx)
+}
+
+// InvalidateContextLimit drops route-specific estimates and invalidates any
+// in-flight probe without provider I/O. Explicit pins survive endpoint changes.
+func (m *Manager) InvalidateContextLimit() {
 	m.mu.Lock()
-	if m.manualContextLimit > 0 {
-		m.Settings.ContextLimit = m.manualContextLimit
-		m.limitResolved = true
+	defer m.mu.Unlock()
+	m.resetLimitLocked()
+}
+
+// EnsureContextLimit resolves the active route outside the lock. A late
+// response must not overwrite a newer probe, model switch or user override.
+func (m *Manager) EnsureContextLimit(ctx context.Context) {
+	type windowProvider interface {
+		ContextWindow(context.Context) (int, string, error)
+	}
+	type routeWindowProvider interface {
+		ProbeContextWindow(context.Context, bool) (int, string, bool, error)
+	}
+	p, detailed := m.Provider.(windowProvider)
+	route, scoped := m.Provider.(routeWindowProvider)
+	m.mu.Lock()
+	interval := limitRetryInterval
+	if m.limitResolved {
+		if !detailed && !scoped {
+			m.mu.Unlock()
+			return
+		}
+		interval = 5 * time.Minute
+	}
+	if time.Since(m.lastLimitAttempt) < interval || m.Provider == nil || ctx.Err() != nil {
 		m.mu.Unlock()
 		return
 	}
-	// Keep the current value as the display fallback (a restored session's
-	// pre-warmed limit, or the previous model's window) but clear the
-	// resolved flag: the probe below must not be skipped, and if it cannot
-	// resolve the new window the value stays marked unresolved and is
-	// retried on a later turn instead of masquerading as the real window.
-	m.limitResolved = false
+	afterLoad := m.selfHosted && m.recheckedAfterLoad && m.lastLimitAttempt.IsZero()
+	m.lastLimitAttempt = time.Now()
+	m.limitEpoch++
+	epoch := m.limitEpoch
 	m.mu.Unlock()
-	m.resolveContextLimit(ctx)
-}
 
-// EnsureContextLimit resolves ContextLimit from the provider until it is
-// known. A manual override (GOGEN_CONTEXT_LIMIT, or a value pinned through
-// UpdateSettings) is resolved by construction and skips the probe;
-// RefreshAfterModelChange preserves that override. An unresolved value (see
-// resolveContextLimit) is re-probed, so a window that was unknown when the
-// session started — a cold models.dev registry, a briefly unreachable
-// endpoint — is picked up on a later turn instead of being pinned to the
-// display fallback for the session's lifetime. Provider I/O runs without
-// holding m.mu.
-func (m *Manager) EnsureContextLimit(ctx context.Context) {
-	m.mu.Lock()
-	skip := m.limitResolved
-	if !skip && !m.lastLimitAttempt.IsZero() && time.Since(m.lastLimitAttempt) < limitRetryInterval {
-		// A recent probe could not resolve the window: do not pay another
-		// provider probe on every round; the throttle keeps the attempt
-		// cost bounded while the limit stays reported as unknown.
-		skip = true
-	}
-	m.mu.Unlock()
-	if skip {
-		return
-	}
-	m.resolveContextLimit(ctx)
-}
-
-// resolveContextLimit fetches the provider limit without holding m.mu, then
-// stores the result. Concurrent resolvers are safe: the first successful
-// store wins unless a manual override lands mid-flight.
-//
-// A provider that cannot resolve the window (it returns 0 — see
-// llm.LLMProvider.ModelContextLimit) does NOT get the 128k display fallback
-// stored as if it were the real window: whatever value is on display is kept
-// and limitResolved stays false, so ContextSnapshot.LimitResolved reports
-// "unknown" (wire consumers then fall back to the model list's per-model
-// limit) and EnsureContextLimit retries later.
-func (m *Manager) resolveContextLimit(ctx context.Context) {
-	limit := 0
-	if m.Provider != nil {
-		if n, err := m.Provider.ModelContextLimit(ctx); err == nil && n > 0 {
-			limit = n
-		}
+	var limit int
+	var err error
+	var selfHosted bool
+	source := "provider"
+	if scoped {
+		limit, source, selfHosted, err = route.ProbeContextWindow(ctx, afterLoad)
+	} else if detailed {
+		limit, source, err = p.ContextWindow(ctx)
+	} else {
+		limit, err = m.Provider.ModelContextLimit(ctx)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.manualContextLimit > 0 {
-		m.Settings.ContextLimit = m.manualContextLimit
-		m.limitResolved = true
+	if epoch != m.limitEpoch {
 		return
 	}
-	if m.limitResolved {
-		// Another resolver landed a real window while this probe ran.
+	if ctx.Err() != nil {
+		m.lastLimitAttempt = time.Time{}
+		return
+	}
+	if err != nil {
 		return
 	}
 	if limit <= 0 {
-		// Unknown: keep the display fallback, stay unresolved (retry after
-		// limitRetryInterval).
-		m.lastLimitAttempt = time.Now()
+		// Even an unloaded model with no advertised capacity needs the
+		// one-shot metadata refresh after its first successful inference.
+		if selfHosted && (m.limitSource == "fallback" || m.limitSource == "restored") {
+			m.selfHosted = true
+			if m.adaptiveLocked() && !m.pinnedLocked() {
+				m.Settings.ContextLimit, m.limitSource, m.limitResolved = 0, "fallback", false
+			}
+		}
 		return
 	}
-	m.Settings.ContextLimit = limit
-	m.limitResolved = true
-	m.lastLimitAttempt = time.Time{}
+	if m.limitSource == "runtime" && (source == "registry" || source == "catalog") {
+		return // weaker evidence cannot replace a confirmed serving window
+	}
+	m.reportedLimit = limit
+	if m.pinnedLocked() {
+		return // advisory only, including when the configured value is higher
+	}
+	m.limitSource, m.selfHosted = source, selfHosted
+	m.applyReportedLimitLocked()
 }
 
 // ContextLimit returns the resolved context window size.
@@ -478,7 +491,11 @@ func (m *Manager) CompactBudget() int {
 func (m *Manager) HardLimit() int {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return m.Settings.ContextLimit - m.Settings.CompactReserveTokens
+	s := m.effectiveLocked()
+	if m.adaptiveLocked() {
+		return s.ContextLimit - s.CompactReserveTokens
+	}
+	return m.Settings.ContextLimit - s.CompactReserveTokens
 }
 
 // CompactLastResort returns the last-resort condensation mode (Phase 0e):
@@ -497,10 +514,10 @@ func (m *Manager) SmartCompact() bool {
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return m.Settings.SmartCompact
+	return m.effectiveLocked().SmartCompact
 }
 
-// DeepDive reports whether compaction keeps the latest user request
+// DeepDive reports whether compaction keeps the latest substantive request
 // verbatim (context_mode: deep_dive).
 func (m *Manager) DeepDive() bool {
 	if m == nil {
@@ -513,23 +530,19 @@ func (m *Manager) DeepDive() bool {
 
 // SmartCompactStopAt is the in-flight token count at which a thinking
 // stream should stop so a summary still fits. It is the context window
-// minus the reserve and the summary output allowance. 0 means the window
-// is not known yet, so the stream is left alone.
+// minus the reserve and the summary output allowance.
 func (m *Manager) SmartCompactStopAt() int {
 	if m == nil {
 		return 0
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	limit := m.Settings.ContextLimit
-	if limit <= 0 {
-		return 0
+	s := m.effectiveLocked()
+	allowance := summaryOutputAllowance
+	if s.ContextManagement == "auto" || s.ContextManagement == "custom" {
+		allowance = min(allowance, s.ContextLimit/8)
 	}
-	stop := limit - m.Settings.CompactReserveTokens - summaryOutputAllowance
-	if stop < 1 {
-		return 1
-	}
-	return stop
+	return max(1, s.ContextLimit-s.CompactReserveTokens-allowance)
 }
 
 // EmergencySummaryAllowance is the token budget assumed for the summary
@@ -554,7 +567,7 @@ const EmergencySummaryAllowance = 2000
 // (deepDiveFreeable).
 func (m *Manager) ChooseCompactKeep(messages []llm.Message, counts []int, needed int, pinned map[int]struct{}) int {
 	m.mu.RLock()
-	keep := m.Settings.CompactKeepRecentMessages
+	keep := m.effectiveLocked().CompactKeepRecentMessages
 	m.mu.RUnlock()
 	if needed <= 0 {
 		return keep
@@ -619,7 +632,7 @@ func middleTokensBetween(messages []llm.Message, counts []int, from, to int) int
 func (m *Manager) CompactKeepRecentMessages() int {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return m.Settings.CompactKeepRecentMessages
+	return m.effectiveLocked().CompactKeepRecentMessages
 }
 
 // AutoCompactEnabled reports whether automatic compaction is enabled
@@ -628,7 +641,7 @@ func (m *Manager) CompactKeepRecentMessages() int {
 func (m *Manager) AutoCompactEnabled() bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return m.Settings.CompactThreshold > 0
+	return m.effectiveLocked().CompactThreshold > 0
 }
 
 // SetContextLimit sets the context window size directly, bypassing provider
@@ -637,8 +650,25 @@ func (m *Manager) AutoCompactEnabled() bool {
 func (m *Manager) SetContextLimit(limit int) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.setRestoredLocked(limit)
+}
+
+// RestoreLimit treats persisted values only as a warm start. An explicit
+// setting in this workspace takes precedence over a previous session.
+func (m *Manager) RestoreLimit(limit int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.resetLimitLocked()
+	if !m.pinnedLocked() && limit > 0 {
+		m.setRestoredLocked(limit)
+	}
+}
+
+func (m *Manager) setRestoredLocked(limit int) {
+	m.limitEpoch++
 	m.Settings.ContextLimit = limit
-	m.limitResolved = true
+	m.limitSource = "restored"
+	m.limitResolved = limit > 0
 	m.lastLimitAttempt = time.Time{}
 }
 
@@ -675,22 +705,17 @@ func HasTruncatedTail(content string) bool {
 // TruncateToolResult caps tool output stored in canonical history / LLM views.
 func (m *Manager) TruncateToolResult(content string) string {
 	m.mu.RLock()
-	max := m.Settings.MaxToolResultBytes
+	max := m.effectiveLocked().MaxToolResultBytes
 	m.mu.RUnlock()
 	return truncateToolResult(content, max)
 }
 
 // truncateToolResult caps content to max bytes and appends a truncation
 // marker. The marker's length is reserved up front so the capped result fits
-// within max bytes (Truncate with MarkerInBudget; the previous behavior
-// returned max + marker, exceeding the budget). Content already carrying the
-// marker is returned unchanged (idempotency: a later pass must not
-// re-truncate an already-capped result).
+// within max bytes. An upstream producer's marker does not imply it used
+// the same budget, particularly after switching to a smaller model.
 func truncateToolResult(content string, max int) string {
 	if max <= 0 || len(content) <= max {
-		return content
-	}
-	if strings.Contains(content, toolResultTruncationMarker) {
 		return content
 	}
 	marker := fmt.Sprintf("\n… truncated (%d bytes total)", len(content))
@@ -699,6 +724,11 @@ func truncateToolResult(content string, max int) string {
 
 // ContextSnapshot summarizes context window usage for display.
 type ContextSnapshot struct {
+	ContextSource   string
+	UsageSource     string
+	ContextHint     string
+	ReportedLimit   int
+	ReserveTokens   int
 	Limit           int
 	Used            int
 	Stored          int
@@ -714,8 +744,7 @@ type ContextSnapshot struct {
 	Percent         float64
 	// LimitResolved is true when Limit is a real value for this session
 	// (provider probe, restore snapshot, or manual pin) and false when it
-	// is the DefaultContextLimit display fallback for an unresolved window.
-	// Wire consumers use it to keep "unknown" from masquerading as 128k.
+	// is a provisional budget, not a verified window.
 	LimitResolved bool
 }
 
@@ -742,10 +771,12 @@ func (m *Manager) SnapshotWithCounts(canonical, llmView []llm.Message, canonical
 // stored is the pre-computed token count for canonical messages.
 func (m *Manager) snapshot(canonical, llmView []llm.Message, stored int) ContextSnapshot {
 	m.mu.RLock()
-	limit := m.Settings.ContextLimit
+	s := m.effectiveLocked()
+	limit := s.ContextLimit
 	limitResolved := m.limitResolved
-	if limit <= 0 {
-		limit = config.DefaultContextLimit
+	source, reported := m.limitSource, m.reportedLimit
+	if m.selfHosted && !limitResolved && m.adaptiveLocked() {
+		source = "fallback"
 	}
 	compactAt := m.compactBudgetLocked()
 	m.mu.RUnlock()
@@ -759,35 +790,33 @@ func (m *Manager) snapshot(canonical, llmView []llm.Message, stored int) Context
 	}
 	used := stored + sysTokens
 
-	warnAt := 0
-	if compactAt > 0 {
-		warnAt = int(float64(limit) * WarnThreshold)
-		if warnAt > compactAt {
-			warnAt = compactAt // small windows: warn exactly when compaction would trigger
-		}
+	snap := ContextSnapshot{
+		ContextSource:   source,
+		ReportedLimit:   reported,
+		ContextHint:     contextHint(s, source, reported),
+		ReserveTokens:   s.CompactReserveTokens,
+		LimitResolved:   limitResolved,
+		Limit:           limit,
+		Stored:          stored,
+		CompactAt:       compactAt,
+		MessageCount:    len(canonical),
+		ToolTruncated:   hasTruncatedToolResults(canonical),
+		CompactDisabled: compactAt <= 0,
 	}
-	snap := m.buildSnapshot(limit, compactAt, warnAt, stored, used, len(canonical), hasTruncatedToolResults(canonical))
-	snap.LimitResolved = limitResolved
+	snap.SetUsage(used, "estimate")
 	return snap
 }
 
-// buildSnapshot creates a ContextSnapshot from computed values.
-func (m *Manager) buildSnapshot(limit, compactAt, warnAt, stored, used, msgCount int, truncated bool) ContextSnapshot {
-	snap := ContextSnapshot{
-		Limit:           limit,
-		Used:            used,
-		Stored:          stored,
-		CompactAt:       compactAt,
-		MessageCount:    msgCount,
-		ToolTruncated:   truncated,
-		CompactDisabled: compactAt <= 0,
-		NearCompact:     compactAt > 0 && used >= compactAt,
-		WarnNearCompact: compactAt > 0 && used >= warnAt,
+// SetUsage keeps the badge and thresholds tied to the same token count,
+// including when a provider baseline supersedes the local estimate.
+func (s *ContextSnapshot) SetUsage(used int, source string) {
+	s.Used, s.UsageSource = used, source
+	s.Percent = 0
+	if s.Limit > 0 {
+		s.Percent = float64(used) / float64(s.Limit)
 	}
-	if limit > 0 {
-		snap.Percent = float64(used) / float64(limit)
-	}
-	return snap
+	s.NearCompact = s.CompactAt > 0 && used >= s.CompactAt
+	s.WarnNearCompact = s.NearCompact || (s.CompactAt > 0 && s.Limit > 0 && used >= int(float64(s.Limit)*WarnThreshold))
 }
 
 func hasTruncatedToolResults(messages []llm.Message) bool {
@@ -800,15 +829,12 @@ func hasTruncatedToolResults(messages []llm.Message) bool {
 }
 
 func (m *Manager) compactBudgetLocked() int {
-	limit := m.Settings.ContextLimit
-	if limit <= 0 {
-		limit = config.DefaultContextLimit
-	}
-	if m.Settings.CompactThreshold <= 0 {
+	s := m.effectiveLocked()
+	if s.CompactThreshold <= 0 {
 		return 0 // auto-compaction disabled
 	}
-	budget := int(float64(limit) * m.Settings.CompactThreshold)
-	budget -= m.Settings.CompactReserveTokens
+	budget := int(float64(s.ContextLimit) * s.CompactThreshold)
+	budget -= s.CompactReserveTokens
 	if budget < 1000 {
 		budget = 1000
 	}
@@ -824,7 +850,7 @@ func (m *Manager) compactBudgetLocked() int {
 // provider prompt_tokens baseline, which includes the overhead).
 func (m *Manager) ShouldCompactWithOverhead(messages []llm.Message, overhead int) bool {
 	m.mu.RLock()
-	keep := m.Settings.CompactKeepRecentMessages
+	keep := m.effectiveLocked().CompactKeepRecentMessages
 	budget := m.compactBudgetLocked()
 	m.mu.RUnlock()
 	if budget <= 0 {
@@ -840,7 +866,7 @@ func (m *Manager) ShouldCompactWithOverhead(messages []llm.Message, overhead int
 // Safe to call every turn; only rewrites oversized bodies (one-time sticky rewrite).
 func (m *Manager) EnsureToolResultsCapped(messages []llm.Message) bool {
 	m.mu.RLock()
-	max := m.Settings.MaxToolResultBytes
+	max := m.effectiveLocked().MaxToolResultBytes
 	m.mu.RUnlock()
 	if max <= 0 {
 		return false
@@ -848,9 +874,6 @@ func (m *Manager) EnsureToolResultsCapped(messages []llm.Message) bool {
 	changed := false
 	for i := range messages {
 		if messages[i].Role != "tool" || messages[i].Content == "" {
-			continue
-		}
-		if strings.Contains(messages[i].Content, toolResultTruncationMarker) {
 			continue
 		}
 		if len(messages[i].Content) <= max {
@@ -930,7 +953,7 @@ type CompactOptions struct {
 // (per opts.Keep or the configured default). Pinned indices are preserved in
 // the tail and remapped for the compacted history.
 //
-// In deep dive (Settings.DeepDive), when the latest user request lies before
+// In deep dive (Settings.DeepDive), when the current task lies before
 // the tail, the middle is split around it instead: a session summary before
 // the request, the request verbatim, and a progress summary after it (see
 // compactAroundRequest). A summary that was written is returned as it is,
@@ -957,7 +980,7 @@ func (m *Manager) Compact(ctx context.Context, messages []llm.Message, opts Comp
 	switch {
 	case keep == 0:
 		m.mu.RLock()
-		keep = m.Settings.CompactKeepRecentMessages
+		keep = m.effectiveLocked().CompactKeepRecentMessages
 		m.mu.RUnlock()
 	case keep == NoTailKeep:
 		keep = 0
@@ -977,7 +1000,8 @@ func (m *Manager) compactPinned(ctx context.Context, messages []llm.Message, kee
 		return messages, copyIntSet(pinned), nil
 	}
 
-	headIdx, tailStart, ok := compactBounds(messages, keep, forced, pinned, m.DeepDive())
+	deepDive := m.DeepDive()
+	headIdx, tailStart, ok := compactBounds(messages, keep, forced, pinned, deepDive)
 	if !ok {
 		// No user message to preserve as the head; compacting would drop
 		// messages without anything to anchor the summary.
@@ -986,7 +1010,7 @@ func (m *Manager) compactPinned(ctx context.Context, messages []llm.Message, kee
 	if tailStart <= headIdx+1 {
 		return messages, copyIntSet(pinned), nil
 	}
-	if m.DeepDive() && !opts.SingleSummary {
+	if deepDive && !opts.SingleSummary {
 		if reqIdx := deepDiveRequestIndex(messages, headIdx, tailStart); reqIdx >= 0 {
 			compact, pins, wrote, err := m.compactAroundRequest(ctx, messages, headIdx, reqIdx, tailStart, opts)
 			// A summary that was written is returned as it is, including
@@ -1054,7 +1078,11 @@ func (m *Manager) compactPinned(ctx context.Context, messages []llm.Message, kee
 	// message), and the middle to summarize; the instruction tells the model
 	// to summarize only the middle — head and tail are preserved verbatim by
 	// construction below.
-	summary, err := m.summarizeMiddle(ctx, viewPrefix, messages[:headIdx+1], middle, knownTokens, opts.Tools, opts.AllowedTools, summaryInstruction)
+	instruction := summaryInstruction
+	if deepDive {
+		instruction = sessionSummaryInstruction
+	}
+	summary, err := m.summarizeMiddle(ctx, viewPrefix, messages[:headIdx+1], middle, knownTokens, opts.Tools, opts.AllowedTools, instruction)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1231,33 +1259,63 @@ func isMachineMessage(content string) bool {
 		strings.HasPrefix(content, ReadImagePrefix)
 }
 
-// LatestRequestIndex returns the index of the latest real user request,
-// or -1 when messages has none.
+// LatestRequestIndex selects Deep Dive's task anchor. A continuation is
+// still a user message (including for history and explicit pins), but it
+// doesn't displace the request whose constraints we want to keep. If all
+// requests are continuations, the first is already protected as the head.
 func LatestRequestIndex(messages []llm.Message) int {
-	return latestRequestIndex(messages, 0, len(messages))
+	return latestRequestIndex(messages, true)
 }
 
-// LatestRequestContent returns the text of the latest real user request,
-// or "" when messages has none. Deep dive uses it to remember a request
-// that condensation kept verbatim.
-func LatestRequestContent(messages []llm.Message) string {
-	i := LatestRequestIndex(messages)
+func latestRequestIndex(messages []llm.Message, deepDive bool) int {
+	first := -1
+	for i := len(messages) - 1; i >= 0; i-- {
+		if !IsRequest(messages[i]) {
+			continue
+		}
+		if !deepDive || !IsContinuation(messages[i]) {
+			return i
+		}
+		first = i
+	}
+	return first
+}
+
+// LatestRequestContent identifies the request kept by condensation. Default
+// tracks the last user turn, while Deep Dive tracks the underlying task.
+func LatestRequestContent(messages []llm.Message, deepDive bool) string {
+	i := latestRequestIndex(messages, deepDive)
 	if i < 0 {
 		return ""
 	}
 	return messages[i].Content
 }
 
-// latestRequestIndex returns the index of the latest real user request in
-// messages[from:to] (compaction summaries and machine messages are
-// skipped), or -1.
-func latestRequestIndex(messages []llm.Message, from, to int) int {
-	for i := to - 1; i >= from; i-- {
-		if IsRequest(messages[i]) {
-			return i
+// IsContinuation matches only complete, unambiguous text replies. Never
+// infer intent from length or a prefix: "continue, but don't deploy" is a
+// new instruction, as is a message carrying an attachment.
+func IsContinuation(msg llm.Message) bool {
+	if msg.Role != "user" || msg.HasImages() || len(msg.Content) > 64 {
+		return false
+	}
+	text := strings.ToLower(strings.TrimRight(strings.TrimSpace(msg.Content), ".!"))
+	text = strings.Join(strings.Fields(strings.ReplaceAll(text, ",", " ")), " ")
+	switch text {
+	case "yes", "ok", "okay", "sure", "yes please":
+		return true
+	}
+	for _, prefix := range []string{"yes ", "ok ", "okay ", "sure "} {
+		if strings.HasPrefix(text, prefix) {
+			text = strings.TrimPrefix(text, prefix)
+			break
 		}
 	}
-	return -1
+	text = strings.TrimSuffix(strings.TrimPrefix(text, "please "), " please")
+	switch text {
+	case "continue", "keep going", "go on", "proceed", "go ahead", "do it", "carry on":
+		return true
+	}
+	return false
 }
 
 // IsRequest reports whether msg is a real user request: a user-role message
@@ -1280,7 +1338,7 @@ func NoteSummaryIndex(messages []llm.Message, deepDive bool) int {
 		if IsCompactionSummary(messages[i].Content) {
 			return i
 		}
-		if deepDive && IsRequest(messages[i]) {
+		if deepDive && IsRequest(messages[i]) && !IsContinuation(messages[i]) {
 			return -1
 		}
 	}
@@ -1288,13 +1346,13 @@ func NoteSummaryIndex(messages []llm.Message, deepDive bool) int {
 }
 
 // deepDiveRequestIndex returns the request the deep-dive layout keeps
-// verbatim: the latest real user request after the head, when it lies
+// verbatim: the latest substantive request after the head, when it lies
 // before tailStart. -1 means the normal layout applies, because there is no
 // later request, or the latest one is already in the kept tail and
 // everything before the tail is earlier conversation.
 func deepDiveRequestIndex(messages []llm.Message, headIdx, tailStart int) int {
-	reqIdx := latestRequestIndex(messages, headIdx+1, len(messages))
-	if reqIdx >= tailStart {
+	reqIdx := LatestRequestIndex(messages)
+	if reqIdx <= headIdx || reqIdx >= tailStart {
 		return -1
 	}
 	return reqIdx
@@ -1465,21 +1523,14 @@ func stripImages(msgs []llm.Message) []llm.Message {
 // legacy path), this leaves room for the summary output while keeping the
 // request under the window. Callers must hold m.mu (R or W).
 func (m *Manager) summaryRequestBudgetLocked() int {
-	limit := m.Settings.ContextLimit
-	if limit <= 0 {
-		limit = config.DefaultContextLimit
-	}
-	budget := limit - m.Settings.CompactReserveTokens
-	if budget < 2000 {
-		budget = 2000
-	}
-	return budget
+	s := m.effectiveLocked()
+	return max(1, s.ContextLimit-s.CompactReserveTokens)
 }
 
 func (m *Manager) summarizeMessagesDepth(ctx context.Context, messages []llm.Message, depth int) (string, error) {
 	if depth >= maxSummarizeDepth {
 		m.mu.RLock()
-		maxTool := m.Settings.MaxToolResultBytes
+		maxTool := m.effectiveLocked().MaxToolResultBytes
 		maxIn := m.maxSummaryInputTokensLocked()
 		m.mu.RUnlock()
 		text := renderMessagesForSummary(messages, maxTool)
@@ -1490,7 +1541,7 @@ func (m *Manager) summarizeMessagesDepth(ctx context.Context, messages []llm.Mes
 
 func (m *Manager) summarizeMessages(ctx context.Context, messages []llm.Message, depth int) (string, error) {
 	m.mu.RLock()
-	maxTool := m.Settings.MaxToolResultBytes
+	maxTool := m.effectiveLocked().MaxToolResultBytes
 	maxIn := m.maxSummaryInputTokensLocked()
 	m.mu.RUnlock()
 	text := renderMessagesForSummary(messages, maxTool)
@@ -1527,15 +1578,7 @@ func (m *Manager) summarizeMessages(ctx context.Context, messages []llm.Message,
 const summaryOutputAllowance = 4000
 
 func (m *Manager) maxSummaryInputTokensLocked() int {
-	limit := m.Settings.ContextLimit
-	if limit <= 0 {
-		limit = config.DefaultContextLimit
-	}
-	budget := limit - m.Settings.CompactReserveTokens - summaryOutputAllowance
-	if budget < 2000 {
-		budget = 2000
-	}
-	return budget
+	return max(1, m.summaryRequestBudgetLocked()-summaryAllowance(m.budgetLimitLocked()))
 }
 
 // summarizeRequest calls the provider with the full continuation-summary
@@ -1606,10 +1649,14 @@ func adjustCompactTailStart(messages []llm.Message, start int) int {
 // summarizeTextPrompt builds the system-role prompt for the flattened
 // segment summarization. It reuses summaryFraming and summaryPreserveList so
 // the shared guidance cannot drift from summaryInstruction.
-func summarizeTextPrompt(segment string) string {
+func summarizeTextPrompt(segment string, deepDive bool) string {
+	preserve := summaryPreserveList
+	if deepDive {
+		preserve += "\n" + deepDiveConstraints
+	}
 	return summaryFraming + ` Do not reply to the segment below, do not continue the conversation, and do not quote it verbatim.
 
-Summarize the conversation segment below. ` + summaryPreserveList + `
+Summarize the conversation segment below. ` + preserve + `
 
 Be concise but keep facts the agent needs to continue without re-reading everything.
 Do not invent information. Output only the summary text.
@@ -1623,9 +1670,13 @@ func (m *Manager) summarizeText(ctx context.Context, segment string) (string, er
 		return "", nil
 	}
 
-	resp, err := m.Provider.GenerateResponse(ctx, []llm.Message{
-		{Role: "system", Content: summarizeTextPrompt(segment)},
-	}, nil, nil)
+	req := []llm.Message{
+		{Role: "system", Content: summarizeTextPrompt(segment, m.DeepDive())},
+	}
+	if m.EstimateTokens(req) > m.RequestLimit() {
+		return "", errors.New("summary prompt exceeds the input budget; reduce the response reserve or increase the context window")
+	}
+	resp, err := m.Provider.GenerateResponse(ctx, req, nil, nil)
 	if err != nil {
 		return "", fmt.Errorf("context summarization failed: %w", err)
 	}
@@ -1645,7 +1696,7 @@ func (m *Manager) CondenseMessage(ctx context.Context, msg llm.Message) (string,
 		return "", errors.New("no provider configured for condensation")
 	}
 	m.mu.RLock()
-	maxTool := m.Settings.MaxToolResultBytes
+	maxTool := m.effectiveLocked().MaxToolResultBytes
 	maxIn := m.maxSummaryInputTokensLocked()
 	m.mu.RUnlock()
 	text := renderMessagesForSummary([]llm.Message{msg}, maxTool)
@@ -1666,7 +1717,7 @@ func (m *Manager) CondensedReplacementTokens(msg llm.Message) (tokens int, trunc
 		return 0, false
 	}
 	m.mu.RLock()
-	maxTool := m.Settings.MaxToolResultBytes
+	maxTool := m.effectiveLocked().MaxToolResultBytes
 	maxIn := m.maxSummaryInputTokensLocked()
 	m.mu.RUnlock()
 	text := renderMessagesForSummary([]llm.Message{msg}, maxTool)

@@ -102,7 +102,7 @@ async function main() {
   check('badge does NOT set a native title', !badge.hasAttribute('title') && !badge.title);
   const aria = badge.getAttribute('aria-label') || '';
   check('aria-label carries the percentage', aria.includes('16%'));
-  check('aria-label carries the token counts', aria.includes('128,000'));
+  check('aria-label carries the token counts', aria.includes((128000).toLocaleString()));
   check('visible label still shows the percentage', badge.textContent.includes('16%'));
 
   // Two more identical frames: the aria-label must not be rewritten.
@@ -134,6 +134,27 @@ async function main() {
   check('focus shows the custom tooltip', tooltip.style.display === 'block');
   badge.dispatchEvent(new window.Event('blur'));
   check('blur hides the tooltip', tooltip.style.display === 'none');
+
+  recv({ type: 'context', sessionId: 'A', usedTokens: 900, contextLimit: 1000, warnNearCompact: true });
+  check('routine pressure stays in the badge', badge.textContent.includes('90%')
+    && !document.querySelector('#near-compact-banner:not([hidden])'));
+  recv({ type: 'config', sessionId: 'A', model: 'm1', mode: 'act', reasoningEfforts: [] });
+  check('basic config does not erase usage', badge.textContent.includes('90%'));
+
+  recv({ type: 'context', sessionId: 'A', usedTokens: 1024, provisionalLimit: 4096,
+    contextSource: 'fallback', usageSource: 'estimate', reserveTokens: 512, compactAt: 3000 });
+  recv({ type: 'models', models: [{ id: 'm1', current: true, contextLimit: 128000 }] });
+  check('late model list does not replace a provisional budget', badge.textContent.includes('25%'));
+  badge.dispatchEvent(new window.Event('focus'));
+  check('tooltip explains the provisional budget', tooltip.textContent.includes('provisional')
+    && tooltip.textContent.includes('Window source: fallback') && tooltip.textContent.includes('Usage source: estimate')
+    && tooltip.textContent.includes('Response reserve: 512') && tooltip.textContent.includes('Compact at:'));
+  recv({ type: 'context', sessionId: 'A', contextLimit: 16384, contextSource: 'runtime',
+    usageSource: 'provider', reserveTokens: 0 });
+  check('empty resolved session refreshes source and explicit zero reserve on hover',
+    tooltip.textContent.includes('Window source: runtime') && tooltip.textContent.includes('Usage source: provider')
+    && tooltip.textContent.includes('Response reserve: 0') && !tooltip.textContent.includes('provisional'));
+  badge.dispatchEvent(new window.Event('blur'));
 
   console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`);
   process.exit(failures === 0 ? 0 : 1);

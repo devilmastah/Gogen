@@ -148,11 +148,12 @@ func wsHandleProviderDelete(req *wsRequest) {
 		return
 	}
 	providers = append(providers[:idx], providers[idx+1:]...)
-	s.applyProviderList(ws, providers)
-	// Sessions whose selected model was served by the removed profile must
-	// not silently route to the wrong endpoint: re-validate each session's
-	// current model against the refreshed catalog and clear it when gone.
-	go s.revalidateSessionModels()
+	s.ws.SetOpenAIProviders(providers)
+	s.persistAndBroadcast(func() {
+		// Revalidation must see the new profiles, never the old catalog.
+		s.applyProviderProfilesToAll()
+		go s.revalidateSessionModels()
+	}, true)
 }
 
 // wsHandleTestProvider runs the connectivity + catalog test against a
@@ -244,7 +245,9 @@ func (s *Server) applyProviderProfilesToAll() {
 	profiles := s.ws.providerProfiles()
 	for _, rt := range s.registry.runtimes() {
 		if p, ok := rt.agent.Provider.(*llm.OpenAIProvider); ok {
-			_ = p.SetProfiles(profiles)
+			if err := p.SetProfiles(profiles); err == nil {
+				rt.agent.InvalidateProviderContext()
+			}
 		}
 	}
 }
@@ -279,6 +282,7 @@ func (s *Server) revalidateSessionModels() {
 		}
 		if p, ok := rt.agent.Provider.(*llm.OpenAIProvider); ok {
 			_ = p.SetModel("")
+			rt.agent.InvalidateProviderContext()
 		}
 		_, _ = rt.agent.Provider.ModelContextLimit(ctx) // sole-model auto-select
 		s.pushConfigForAgent(rt.agent)

@@ -59,9 +59,9 @@ func TestRestoreRefreshesStaleContextLimit(t *testing.T) {
 
 // TestRestoreUnresolvableLimitStaysUnresolved pins the other half: when the
 // provider cannot resolve the window (no n_ctx, no models.dev entry), the
-// snapshot's value stays on display but must NOT be reported as the model's
-// resolved window — wire consumers then fall back to the model list instead
-// of showing the stale number as fact.
+// snapshot pre-warm is cleared by the refresh. Budgeting uses the provisional
+// window and must NOT report the previous model's number as resolved — wire
+// consumers then fall back to the model list instead of showing a stale fact.
 func TestRestoreUnresolvableLimitStaysUnresolved(t *testing.T) {
 	srv := modelsServer(t, "m1") // no n_ctx in the provider JSON
 	p := llm.NewOpenAIProvider("", "", srv.URL+"/v1", t.TempDir())
@@ -73,14 +73,24 @@ func TestRestoreUnresolvableLimitStaysUnresolved(t *testing.T) {
 		Model:        "m1",
 		Messages:     []llm.Message{{Role: "user", Content: "hi"}},
 	}, "sess-1")
+	if got := a.ContextLimit(); got != 64000 {
+		t.Fatalf("pre-warm: limit = %d, want 64000", got)
+	}
 
 	a.ValidateRestoredModel(t.Context(), "m1")
 
-	if got := a.ContextLimit(); got != 64000 {
-		t.Fatalf("display limit = %d, want the snapshot's 64000 kept", got)
+	if got := a.ContextLimit(); got != 0 {
+		t.Fatalf("limit after failed refresh = %d, want 0 (unknown window)", got)
 	}
-	if snap := a.ContextStats(t.Context()).Snapshot; snap.LimitResolved {
+	if got := a.Context.BudgetLimit(); got != 16*1024 {
+		t.Fatalf("budget after failed refresh = %d, want the provisional 16384", got)
+	}
+	snap := a.ContextStats(t.Context()).Snapshot
+	if snap.LimitResolved {
 		t.Fatal("unresolvable window must not be reported as resolved")
+	}
+	if snap.Limit != 16*1024 || snap.ContextSource != "fallback" {
+		t.Fatalf("snapshot = %+v, want provisional fallback budget", snap)
 	}
 }
 

@@ -31,6 +31,7 @@ var settingsFlagKeys = []string{
 // a covered key must exist in the server registry (no invented settings), and
 // every registry key must be covered or listed with a reason.
 var settingsExcluded = map[string]string{
+	"contextOverrides": "edited via per-budget pin controls, not a raw CSV row",
 	// Job notices need per-session hook install/remove near the delivery path
 	// (the TUI's hook wrapper is focus-aware); deferred to its own change.
 	"jobNotices": "per-session hooks still read the startup config",

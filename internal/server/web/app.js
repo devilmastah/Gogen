@@ -132,6 +132,7 @@
             applyMCPSettings,
             applyProviderSettings,
             applyRuntimeSettings,
+            refreshContextAdvice,
             refreshEmbeddingModels,
             closeSettings,
             diffViewerMode,
@@ -266,9 +267,6 @@
         const tbModelFilter = document.getElementById('tb-model-filter');
         const tbThinkingGrid = document.getElementById('tb-thinking-grid');
         const tbThinkingSection = document.getElementById('tb-thinking-section');
-        const nearCompactBanner = document.getElementById('near-compact-banner');
-        const ncbCompactBtn = document.getElementById('ncb-compact-btn');
-        const ncbDismissBtn = document.getElementById('ncb-dismiss-btn');
         const condensedBanner = document.getElementById('condensed-banner');
         const condensedBannerText = document.getElementById('condensed-banner-text');
         const condensedBannerDismiss = document.getElementById('condensed-banner-dismiss');
@@ -661,7 +659,10 @@
             if (!tbContextBadge) return;
             if (!ensureToolbarBadgeNodes()) return;
             const used = (data && data.usedTokens) || 0;
-            const limit = (data && data.contextLimit) || 0;
+            const limit = displayContextLimit(data);
+            const provisional = !data?.contextLimit;
+            const limitLabel = (provisional ? '~' : '') + formatTokenCount(limit);
+            const limitDescription = (provisional ? 'provisional ' : '') + limit.toLocaleString();
             if (limit <= 0) {
                 // No window size known at all — nothing to render.
                 tbBadgeRing.style.setProperty('--ctx-pct', '0%');
@@ -684,9 +685,9 @@
                 // show "—/limit" instead of claiming 0% of a window the
                 // system prompt alone already occupies.
                 tbBadgeRing.style.setProperty('--ctx-pct', '0%');
-                const label = ` —/${formatTokenCount(limit)}`;
+                const label = ` —/${limitLabel}`;
                 if (tbBadgeLabel.nodeValue !== label) tbBadgeLabel.nodeValue = label;
-                const aria = `Context usage: nothing counted yet, limit ${limit.toLocaleString()} tokens`;
+                const aria = `Context usage: nothing counted yet, limit ${limitDescription} tokens`;
                 if (tbBadgeAria !== aria) { tbContextBadge.setAttribute('aria-label', aria); tbBadgeAria = aria; }
                 const tone = '';
                 if (tbBadgeTone !== tone) {
@@ -697,9 +698,9 @@
             }
             const pct = Math.min(100, Math.round((used / limit) * 100));
             tbBadgeRing.style.setProperty('--ctx-pct', pct + '%');
-            const label = ` ${pct}% ${formatTokenCount(used)}/${formatTokenCount(limit)}`;
+            const label = ` ${pct}% ${formatTokenCount(used)}/${limitLabel}`;
             if (tbBadgeLabel.nodeValue !== label) tbBadgeLabel.nodeValue = label;
-            const aria = `Context usage: ${pct}% of ${limit.toLocaleString()} tokens (${used.toLocaleString()} used)`;
+            const aria = `Context usage: ${pct}% of ${limitDescription} tokens (${used.toLocaleString()} used)`;
             if (tbBadgeAria !== aria) { tbContextBadge.setAttribute('aria-label', aria); tbBadgeAria = aria; }
             const tone = pct >= 90 ? 'danger' : pct >= 75 ? 'warning' : '';
             if (tbBadgeTone !== tone) {
@@ -716,19 +717,25 @@
         // aria-label instead), so nothing overlaps this custom tooltip.
         function showContextTooltip() {
             const d = lastContextData || {};
-            if (!d.contextLimit && !d.usedTokens) return;
+            const limit = displayContextLimit(d);
+            if (!limit && !d.usedTokens) return hideContextTooltip();
             const lines = [];
             lines.push('── Context ──');
             if (d.usedTokens) lines.push(`Used: ${formatTokenCount(d.usedTokens)}`);
-            else if (d.contextLimit) lines.push('Used: — (nothing counted yet)');
-            if (d.contextLimit) lines.push(`Limit: ${formatTokenCount(d.contextLimit)}`);
+            else if (limit) lines.push('Used: — (nothing counted yet)');
+            if (d.usageSource || d.usedSource) lines.push(`Usage source: ${d.usageSource || d.usedSource}`);
+            if (limit) {
+                lines.push(`Limit: ${limit.toLocaleString()}${d.contextLimit ? '' : ' (provisional)'}`);
+                const source = d.contextSource || (!d.contextLimit && !d.provisionalLimit ? 'catalog' : '');
+                if (source) lines.push(`Window source: ${source}`);
+            }
+            if (typeof d.reserveTokens === 'number') lines.push(`Response reserve: ${d.reserveTokens.toLocaleString()} tokens`);
             if (d.promptTokens) lines.push(`Prompt: ${formatTokenCount(d.promptTokens)}`);
             if (d.completionTokens) lines.push(`Completion: ${formatTokenCount(d.completionTokens)}`);
             if (d.cachedTokens) lines.push(`Cached: ${formatTokenCount(d.cachedTokens)}`);
             if (d.cachedTokens && d.promptTokens > 0) lines.push(`Cache hit: ${Math.round((d.cachedTokens / d.promptTokens) * 100)}% of prompt`);
             if (d.compactAt) lines.push(`Compact at: ${formatTokenCount(d.compactAt)}`);
             if (d.messageCount > 0) lines.push(`Messages: ${d.messageCount}`);
-            if (d.usedSource) lines.push(`Source: ${d.usedSource}`);
             const prompt = d.totalPromptTokens || 0;
             const completion = d.totalCompletionTokens || 0;
             const cached = d.totalCachedTokens || 0;
@@ -869,15 +876,6 @@
             ws.send(JSON.stringify({ type: 'list_models' }));
         }
 
-        // ── Near-compact banner ──
-        // The server flags warnNearCompact once usage reaches 75% of the
-        // window — before the auto-compaction trigger (nearCompact) — so the
-        // user gets lead time to compact manually. The dismissed flag is a
-        // per-pane working copy mirrored to/from the pane object in
-        // save/loadActivePaneState, so dismissing it on one pane does not
-        // suppress the banner on another. Fresh panes start undismissed.
-        let nearCompactDismissed = false;
-
         // True while a compact command is in flight (server-side summarization
         // can take a while); drives the persistent "Compacting context…"
         // indicator and gates duplicate clicks. Cleared when the compact
@@ -894,15 +892,6 @@
             setInputProgress('compacting', 'Compacting context…');
         }
 
-        ncbCompactBtn?.addEventListener('click', () => {
-            startCompact();
-        });
-
-        ncbDismissBtn?.addEventListener('click', () => {
-            nearCompactDismissed = true;
-            nearCompactBanner.hidden = true;
-        });
-
         // Phase 0e condensation banner: dismissible; a new condensation
         // re-shows it (the server sends a fresh "condensed" message each
         // time a message is condensed).
@@ -910,50 +899,24 @@
             condensedBanner.hidden = true;
         });
 
-        // The server omits contextLimit until the session's window is
-        // resolved (first turn, model switch, or session restore). Until
-        // then the badge seeds from the model list's per-model
-        // contextLimit — the best known estimate; the first resolved
-        // context message carries the authoritative value and overwrites
-        // it. Returns 0 when the catalog has no entry for the model.
-        function catalogContextLimit(model) {
-            if (!model || !availableModels.length) return 0;
-            const m = availableModels.find((x) => x.id === model);
-            return (m && m.contextLimit) || 0;
+        // Never stamp a display estimate onto the server frame. A late
+        // catalog can seed legacy frames, but cannot replace a server budget.
+        function displayContextLimit(data) {
+            if (data?.contextLimit || data?.provisionalLimit) return data.contextLimit || data.provisionalLimit;
+            const pane = activePane();
+            if (!pane?.model) return 0;
+            return availableModels.find((m) => m.id === pane.model &&
+                (m.provider || 'default') === (pane.modelProvider || 'default'))?.contextLimit || 0;
         }
 
         function updateContextInfo(data) {
             lastContextData = data || lastContextData;
-            // warnNearCompact drives the banner (early warning); the server
-            // always sends it explicitly, false included, so a post-compaction
-            // message reliably hides a banner that was previously shown.
-            if (typeof data.warnNearCompact === 'boolean' && nearCompactBanner) {
-                nearCompactBanner.hidden = nearCompactDismissed || !data.warnNearCompact;
-            }
-            const used = data.usedTokens || 0;
-            // A server-provided limit is authoritative; an absent one means
-            // the window is unresolved yet — seed from the model list and
-            // stamp it onto data so the badge and its tooltip agree.
-            contextLimitResolved = !!data.contextLimit;
-            let limit = data.contextLimit || 0;
-            if (!limit) {
-                limit = catalogContextLimit(activePane() && activePane().model);
-                if (limit) data.contextLimit = limit;
-            }
-            if (data.usedSource !== 'estimated') {
-                contextBaseUsed = used;
-                // Server value only (0 until resolved) — the display seed
-                // must not leak into the live-estimation state.
-                contextLimit = contextLimitResolved ? data.contextLimit : 0;
-                contextEstAdded = 0;
-            }
-
-            if (used <= 0 && limit <= 0) {
-                updateToolbarContext(null);
-                return;
-            }
-            // Update toolbar context badge
+            // Even a server estimate supersedes local streaming deltas.
+            contextBaseUsed = data.usedTokens || 0;
+            contextEstAdded = 0;
             updateToolbarContext(data);
+            refreshContextAdvice();
+            if (contextTooltip.style.display === 'block') showContextTooltip();
         }
 
         // Last working directory a config frame carried. The explorer is
@@ -1031,7 +994,10 @@
                     currentModelPricing = modelPricing(active.inputPricePer1M, active.outputPricePer1M, active.cachedPricePer1M);
                 }
             }
-            updateContextInfo(data);
+            // Basic config frames carry toolbar state, not a usage reset.
+            if (data.contextLimit || data.provisionalLimit || data.usageSource || data.usedTokens) {
+                updateContextInfo(data);
+            }
             applyFeatureSettings(data);
             applyRuntimeSettings(data);
             applyStatusDisplayConfig(data);
@@ -1749,12 +1715,7 @@
         // across finalizeThinking so a rewind merge can still reach it.
         let lastFinalizedThinking = null;
         let contextBaseUsed = 0;
-        let contextLimit = 0;
         let contextEstAdded = 0;
-        // True once the server has resolved the session's context window
-        // (a context echo carried contextLimit). While false the badge may
-        // show the model-list seed (catalogContextLimit) instead.
-        let contextLimitResolved = false;
         let lastContextData = null;
         // Coalesces per-token context badge updates into one rAF pass.
         let ctxEstimateRafPending = false;
@@ -1873,7 +1834,7 @@
         }
 
         function bumpContextEstimate(delta) {
-            if (!delta || (contextBaseUsed <= 0 && contextLimit <= 0)) return;
+            if (!delta || (!contextBaseUsed && !lastContextData?.contextLimit && !lastContextData?.provisionalLimit)) return;
             contextEstAdded += estimateTokenCount(delta);
             // Batch the badge update to one rAF pass instead of a DOM write
             // per token. The server sends an authoritative context message at
@@ -1884,23 +1845,13 @@
                 ctxEstimateRafPending = false;
                 if (contextEstAdded === 0) return;
                 const used = contextBaseUsed + contextEstAdded;
-                const data = Object.assign({}, lastContextData || {}, {
+                lastContextData = Object.assign({}, lastContextData, {
                     usedTokens: used,
-                    // Module state only — never lastContextData.contextLimit,
-                    // which may hold the catalog seed (stamped by
-                    // updateContextInfo for display). Feeding the seed back
-                    // here would leak it into the live-estimation state and
-                    // flip contextLimitResolved true (updateContextInfo reads
-                    // it from this object) although the server never resolved
-                    // the window. Display is unaffected: updateContextInfo
-                    // re-derives the seed for the badge/tooltip from the
-                    // catalog when contextLimit is absent.
-                    contextLimit: contextLimit,
+                    usageSource: 'estimate',
                     usedSource: 'estimated',
-                    usedPercent: contextLimit > 0 ? used / contextLimit : 0,
                     toolTruncated: false,
                 });
-                updateContextInfo(data);
+                updateToolbarContext(lastContextData);
             });
         }
 
@@ -1991,10 +1942,7 @@
                 compacting: false,
                 lastContextData: null,
                 contextBaseUsed: 0,
-                contextLimit: 0,
                 contextEstAdded: 0,
-                contextLimitResolved: false,
-                nearCompactDismissed: false,
                 mode: 'act',
                 thinkingLevel: 'off',
                 reasoningEffortsUnsupported: false,
@@ -2102,10 +2050,7 @@
             pane.compacting = compacting;
             pane.lastContextData = lastContextData;
             pane.contextBaseUsed = contextBaseUsed;
-            pane.contextLimit = contextLimit;
             pane.contextEstAdded = contextEstAdded;
-            pane.contextLimitResolved = contextLimitResolved;
-            pane.nearCompactDismissed = nearCompactDismissed;
         }
 
         function loadActivePaneState() {
@@ -2126,14 +2071,9 @@
             compacting = pane.compacting;
             lastContextData = pane.lastContextData;
             contextBaseUsed = pane.contextBaseUsed;
-            contextLimit = pane.contextLimit;
             contextEstAdded = pane.contextEstAdded;
-            // The flag mirrors the active pane too: a stale value across a
-            // switch could make the handleModels re-seed stamp the catalog
-            // seed onto a resolved pane (or skip an unresolved one) before
-            // the re-attach context echo corrects it.
-            contextLimitResolved = !!pane.contextLimitResolved;
-            nearCompactDismissed = !!pane.nearCompactDismissed;
+            updateToolbarContext(lastContextData);
+            refreshContextAdvice();
             _prevTurnActive = turnActive;
             if (cancelBtn) cancelBtn.disabled = !turnActive;
             if (sendBtn) sendBtn.title = turnActive ? 'Queue message (runs after the current turn)' : 'Send';
@@ -2162,7 +2102,10 @@
             } else if (data.model && data.model !== pane.model) {
                 pane.reasoningEffortsUnsupported = false;
             }
-            pane.model = data.model || pane.model;
+            if (data.model) {
+                pane.model = data.model;
+                pane.modelProvider = data.modelProvider || 'default';
+            }
             if (data.sessionLabel) pane.label = data.sessionLabel;
         }
 
@@ -2315,11 +2258,8 @@
                 case 'context':
                     pane.lastContextData = data || pane.lastContextData;
                     if (data.sessionLabel) pane.label = data.sessionLabel;
-                    if (data.usedSource !== 'estimated') {
-                        pane.contextBaseUsed = data.usedTokens || 0;
-                        pane.contextLimit = data.contextLimit || 0;
-                        pane.contextEstAdded = 0;
-                    }
+                    pane.contextBaseUsed = data.usedTokens || 0;
+                    pane.contextEstAdded = 0;
                     break;
                 case 'config':
                     applyPaneMeta(pane, data);
@@ -5575,7 +5515,7 @@
                 if (!payloadIds.has(id)) nestedSessions.delete(id);
             }
             renderSessionList(data.sessions || []);
-            if (data.contextLimit || data.usedTokens) { updateContextInfo(data); }
+            if (data.contextLimit || data.provisionalLimit || data.usedTokens) { updateContextInfo(data); }
 
         }
 
@@ -5841,7 +5781,6 @@
                 appendMessage('system', text);
             } else if (pendingSessionResponse) {
                 pendingSessionResponse = false;
-                nearCompactDismissed = false; // new session: allow the banner again
                 // Only track the session id when the pane actually
                 // adopted it (a skipped re-key keeps the old id).
                 if (data.sessionId && rp.id === data.sessionId) sessionInfoDiv.textContent = data.sessionId;
@@ -5928,13 +5867,7 @@
                 // The catalog loads lazily (idle callback) and can arrive
                 // AFTER the attach context message: re-seed the badge if
                 // the window is still unresolved.
-                if (!contextLimitResolved) {
-                    const seed = catalogContextLimit(activePane() && activePane().model);
-                    if (seed) {
-                        lastContextData = Object.assign({}, lastContextData, { contextLimit: seed });
-                        updateToolbarContext(lastContextData);
-                    }
-                }
+                if (!lastContextData?.contextLimit && !lastContextData?.provisionalLimit) updateToolbarContext(lastContextData);
             } else if (data.model) {
                 // (provider, id): the bare id is not unique across
                 // registered providers.
@@ -5942,7 +5875,7 @@
                 updateModelInfo(data.model, availableModels.find((m) => m.id === data.model && (m.provider || 'default') === owner)?.description);
             }
             // list_models replies omit context stats — don't wipe the indicator
-            if (data.contextLimit || data.usedTokens || data.usedSource) {
+            if (data.contextLimit || data.provisionalLimit || data.usedTokens || data.usedSource || data.usageSource) {
                 updateContextInfo(data);
             }
 
@@ -6918,13 +6851,13 @@
 
         // === Composer block height (--composer-h) ===
         // The scroll-to-bottom button floats above the composer block
-        // (toolbar + near-compact banner + input row). Measure the block's
+        // (toolbar + condensation notice + input row). Measure the block's
         // live height so the button never overlaps it — the toolbar wraps on
         // narrow screens and the banner appears/disappears, so a constant
         // drifts. Pane switches hide the block entirely (offsetHeight 0).
         function composerRefreshVar() {
             let h = 0;
-            for (const id of ['composer-toolbar', 'near-compact-banner', 'input-area']) {
+            for (const id of ['composer-toolbar', 'condensed-banner', 'input-area']) {
                 const el = document.getElementById(id);
                 if (el) h += el.offsetHeight;
             }
@@ -6932,7 +6865,7 @@
         }
         if (typeof ResizeObserver !== 'undefined') {
             const composerObs = new ResizeObserver(() => composerRefreshVar());
-            for (const id of ['composer-toolbar', 'near-compact-banner', 'input-area']) {
+            for (const id of ['composer-toolbar', 'condensed-banner', 'input-area']) {
                 const el = document.getElementById(id);
                 if (el) composerObs.observe(el);
             }
@@ -7155,6 +7088,7 @@
         initSettings({
             getWs: () => ws,
             getPane: () => activePane(),
+            getContext: () => lastContextData,
             getModels: () => availableModels,
             requestModels: () => {
                 modelsRequested = false;

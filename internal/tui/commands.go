@@ -243,6 +243,15 @@ func cmdSmartCompact(m *Model, input, trimmed string) (bool, bool, tea.Cmd) {
 		m.appendChatLine(SystemStyle.Render("Smart compact is unavailable in this session"))
 		return true, false, nil
 	}
+	cfg := m.settingsRuntimeConfig()
+	if m.workspace == nil && m.cfg == nil {
+		s := m.agent.Context.SettingsSnapshot()
+		cfg.ContextManagement, cfg.ContextOverrides = s.ContextManagement, s.ContextOverrides
+	}
+	if contextManagement(cfg.ContextManagement) == "auto" {
+		m.appendChatLine(SystemStyle.Render("Smart compact is automatic. Choose Custom in /settings to pin it."))
+		return true, false, nil
+	}
 	next := !m.agent.Context.SmartCompact()
 	if want != nil {
 		next = *want
@@ -251,27 +260,12 @@ func cmdSmartCompact(m *Model, input, trimmed string) (bool, bool, tea.Cmd) {
 	if next {
 		state = "on"
 	}
-	apply := func(a *agent.Agent) {
-		if a != nil {
-			a.SetSmartCompact(next)
-		}
+	cfg.SmartCompact = state
+	if contextManagement(cfg.ContextManagement) == "custom" {
+		settingsTable[settingsRowIndex("smartCompact")].setPin(&cfg, true)
 	}
-	if m.lives != nil {
-		for _, sess := range m.lives.sessions {
-			if sess != nil {
-				apply(sess.agent)
-			}
-		}
-	}
-	apply(m.agent)
-	if m.cfg != nil {
-		m.cfg.SmartCompact = state
-	}
-	if m.workspace != nil {
-		cfg := m.workspace.GetRuntimeConfig()
-		cfg.SmartCompact = state
-		m.workspace.SetRuntimeConfig(cfg)
-	}
+	m.storeSettingsRuntimeConfig(cfg)
+	applySetting(newSettingsHost(m), "smartCompact", &cfg)
 	m.appendChatLine(SystemStyle.Render(fmt.Sprintf("Smart compact: %s (all live sessions; /save-config stores it)", state)))
 	return true, false, nil
 }
@@ -319,7 +313,7 @@ func cmdContextMode(m *Model, input, trimmed string) (bool, bool, tea.Cmd) {
 	}
 	note := ""
 	if deepDive && !m.agent.Context.AutoCompactEnabled() {
-		note = "; auto-compaction is off, so the prompt keeps the default context advice"
+		note = "; auto-compaction is off, use /compact to summarize manually"
 	}
 	m.appendChatLine(SystemStyle.Render(fmt.Sprintf("Context mode: %s (all live sessions; /save-config stores it%s)", mode, note)))
 	return true, false, nil
@@ -378,7 +372,24 @@ func cmdReindex(m *Model, input, trimmed string) (bool, bool, tea.Cmd) {
 }
 
 func cmdContext(m *Model, input, trimmed string) (bool, bool, tea.Cmd) {
-	out, _ := m.agent.HandleContextCommand(m.ctx, input)
+	m.refreshContextStats()
+	stats := m.contextStats
+	// Keep override discrepancies in Settings. The shared formatter already
+	// describes the window and usage sources, reserve and compaction trigger.
+	if s := &stats.Snapshot; s.LimitResolved && s.ReportedLimit > 0 && s.ReportedLimit != s.Limit {
+		s.ContextHint = ""
+	}
+	out := agent.FormatContextDetail(stats)
+	if m.agent != nil && m.agent.Context != nil {
+		mode := contextManagement(m.agent.Context.SettingsSnapshot().ContextManagement)
+		out += fmt.Sprintf("\n  Management: %s", mode)
+		if s := stats.Snapshot; s.Limit > 0 {
+			out += fmt.Sprintf(" · %d tokens", s.Limit)
+			if !s.LimitResolved {
+				out += " (provisional)"
+			}
+		}
+	}
 	m.appendChatLine(SystemStyle.Render(out))
 	m.checkPersistError()
 	return true, false, nil

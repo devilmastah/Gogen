@@ -210,6 +210,83 @@ func TestDeepDiveRequestSurvivesRepeatedCompactions(t *testing.T) {
 	}
 }
 
+func TestDeepDiveContinuationAcrossCompactions(t *testing.T) {
+	p := &regionProvider{}
+	m := newDeepDiveManager(p, true)
+	task := "Refactor auth. Preserve compatibility; do not change the schema or public APIs."
+	msgs := []llm.Message{
+		{Role: "user", Content: "first"}, bulky("prior"), {Role: "user", Content: task},
+		bulky("work"), {Role: "user", Content: "yes, continue"}, bulky("more"),
+		{Role: "user", Content: "OK, go ahead!"}, {Role: "assistant", Content: "next"},
+	}
+	out, _, err := m.Compact(context.Background(), msgs, CompactOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out) != 6 || out[2].Content != task || out[4].Content != msgs[6].Content {
+		t.Fatalf("expected task and recent follow-up verbatim: %s", roles(out))
+	}
+	if len(p.requests) != 2 || !strings.Contains(roles(p.requests[1]), "yes, continue") {
+		t.Fatal("the earlier confirmation was not included in the progress recap")
+	}
+	msgs = append(out, llm.Message{Role: "user", Content: "Please keep going."})
+	msgs = append(msgs, rounds("next", 3)...)
+	next, _, err := m.Compact(context.Background(), msgs, CompactOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(next) != 6 || next[1].Content != out[1].Content || next[2].Content != task ||
+		strings.Join(p.kinds(), ",") != "session,progress,progress" {
+		t.Fatalf("continuing rewrote the task or session: %s, %v", roles(next), p.kinds())
+	}
+}
+
+func TestDeepDiveTaskSelection(t *testing.T) {
+	task := llm.Message{Role: "user", Content: "Keep the public API unchanged"}
+	for _, text := range []string{"yes", " OK ", "Continue!", "Yes, please continue.", "go ahead", "proceed please"} {
+		reply := llm.Message{Role: "user", Content: text}
+		if !IsRequest(reply) || LatestRequestIndex([]llm.Message{task, reply}) != 0 {
+			t.Errorf("%q should remain a user turn without replacing the task", text)
+		}
+		if LatestRequestIndex([]llm.Message{reply}) != 0 {
+			t.Errorf("lost standalone %q", text)
+		}
+	}
+	for _, reply := range []llm.Message{
+		{Role: "user", Content: "stop"}, {Role: "user", Content: "no"},
+		{Role: "user", Content: "use Go"}, {Role: "user", Content: "2"},
+		{Role: "user", Content: "continue?"}, {Role: "user", Content: "yes, change the API"},
+		{Role: "user", Content: "continue, but don't edit files"},
+		{Role: "user", Content: "continue", Images: []llm.ImageInput{{DataURL: "data:image/png;base64,AAAA"}}},
+	} {
+		if LatestRequestIndex([]llm.Message{task, reply}) != 1 {
+			t.Errorf("did not advance to new instruction %q", reply.Content)
+		}
+	}
+}
+
+func TestDeepDiveSummaryConstraints(t *testing.T) {
+	for _, deep := range []bool{false, true} {
+		p := &regionProvider{}
+		m := newDeepDiveManager(p, deep)
+		msgs := append([]llm.Message{{Role: "user", Content: "first"}, bulky("work"), {Role: "user", Content: "continue"}}, rounds("more", 3)...)
+		_, _, err := m.Compact(context.Background(), msgs, CompactOptions{})
+		if err != nil || len(p.requests) != 1 {
+			t.Fatalf("deep=%v: expected one recap, got %d, err=%v", deep, len(p.requests), err)
+		}
+		req := p.requests[0]
+		instruction := req[len(req)-1].Content
+		if !deep && instruction != summaryInstruction {
+			t.Fatal("default summary instruction changed")
+		}
+		for _, prompt := range []string{instruction, summarizeTextPrompt("segment", deep)} {
+			if strings.Contains(prompt, deepDiveConstraints) != deep {
+				t.Fatalf("wrong constraint guidance for deep=%v: %s", deep, prompt)
+			}
+		}
+	}
+}
+
 func TestDeepDiveNewRequestRollsForward(t *testing.T) {
 	p := &regionProvider{}
 	m := newDeepDiveManager(p, true)

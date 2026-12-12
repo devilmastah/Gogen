@@ -103,7 +103,7 @@ func (s *liveStreamStub) GenerateResponseStream(ctx context.Context, _ []llm.Mes
 	}
 }
 
-func (s *liveStreamStub) ModelContextLimit(_ context.Context) (int, error) { return 1000, nil }
+func (s *liveStreamStub) ModelContextLimit(_ context.Context) (int, error) { return testContextLimit, nil }
 func (s *liveStreamStub) SetThinkingLevel(string)                          {}
 func (s *liveStreamStub) ListModels(_ context.Context) ([]llm.ModelInfo, error) {
 	return nil, nil
@@ -124,7 +124,7 @@ func TestLiveHarnessServer(t *testing.T) {
 	}
 	stub := &liveStreamStub{callLen: callLen}
 	exec := agent.NewExecutor(dir)
-	ctxMgr := contextmgr.NewManager(stub, contextmgr.Settings{ContextLimit: 1000})
+	ctxMgr := contextmgr.NewManager(stub, contextmgr.Settings{ContextLimit: testContextLimit})
 	a := agent.NewAgent(stub, exec, ctxMgr)
 	// Pre-load the default session with a large history so the attach
 	// snapshot (deep clone under statsMu) is slow enough for the in-flight

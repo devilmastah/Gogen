@@ -9,16 +9,15 @@ import (
 
 // TestSystemPromptTemplate pins the prompt guidance that models rely on:
 // the parallel-batching rule, tool-output authority, and the
-// compaction/todo guidance. The MCP hint is deliberately NOT part of the
+// todo guidance. The MCP hint is deliberately NOT part of the
 // base template — it is appended only when the session was constructed with
 // MCP servers configured (TestMCPHintGateIsConfigDerived).
 func TestSystemPromptTemplate(t *testing.T) {
 	p := SystemPrompt("/tmp/project")
 	for _, want := range []string{
-		"at most 4",        // parallel read-only cap
-		"ground truth",     // tool output is authoritative
-		"context_pin_last", // survive compaction
-		"todo",             // task tracking
+		"at most 4",    // parallel read-only cap
+		"ground truth", // tool output is authoritative
+		"todo",         // task tracking
 	} {
 		if !strings.Contains(p, want) {
 			t.Errorf("system prompt missing %q", want)

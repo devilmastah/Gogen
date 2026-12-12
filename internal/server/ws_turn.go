@@ -213,11 +213,6 @@ func (s *Server) handleWSUserMessage(ws *wsConn, r *http.Request, pane **session
 		// The reply carries the new model's identity and usage so the client's
 		// toolbar updates from the same frame, in the same order (the send
 		// queue is FIFO): config first, then the answer.
-		resp.Model = cfg.Model
-		resp.ContextLimit = cfg.ContextLimit
-		resp.UsedTokens = cfg.UsedTokens
-		resp.UsedSource = cfg.UsedSource
-		resp.UsedPercent = cfg.UsedPercent
 		echoConfigReply(rt, ws, r.Context(), a, &cfg, &resp, true)
 		return
 	}
@@ -276,12 +271,9 @@ func (s *Server) preprocessWSUserMessage(ws *wsConn, r *http.Request, rt *sessio
 				resp.Type = "models"
 				resp.Models = s.modelEntries(models)
 			}
-			cfg := agentConfigMsg(r.Context(), rt)
-			resp.Model = cfg.Model
-			resp.ContextLimit = cfg.ContextLimit
-			resp.UsedTokens = cfg.UsedTokens
-			resp.UsedSource = cfg.UsedSource
-			resp.UsedPercent = cfg.UsedPercent
+			resp.Model = a.CurrentModel()
+			accum := a.SnapshotUsageAccum()
+			applyContextStats(&resp, a.ContextStats(r.Context()), &accum)
 			_ = ws.writeJSON(resp)
 		}(msg.Content)
 		return nil, true

@@ -11,50 +11,42 @@ import (
 	"gogen/internal/llm/llmtest"
 )
 
-// TestSystemPromptContextAdvice pins which context advice each session gets:
-// the deep-dive text only in deep_dive while auto-compaction is on, the
-// default text otherwise.
-func TestSystemPromptContextAdvice(t *testing.T) {
+func TestSummaryStyleDoesNotChangeSystemPrompt(t *testing.T) {
 	ConfigureSystemPrompt("")
 	t.Cleanup(func() { ConfigureSystemPrompt("") })
 
-	if n := strings.Count(DefaultSystemPromptTemplate(), contextAdviceDefault); n != 1 {
-		t.Fatalf("built-in template holds the default advice %d times, want 1", n)
-	}
 	tests := []struct {
 		name      string
 		deepDive  bool
 		threshold float64
-		want      string
 	}{
-		{"default mode", false, 0.85, contextAdviceDefault},
-		{"deep dive with auto-compaction", true, 0.85, contextAdviceDeepDive},
-		{"deep dive with auto-compaction off falls back", true, 0, contextAdviceDefault},
-		{"default mode with auto-compaction off", false, 0, contextAdviceDefault},
+		{"default mode", false, 0.85},
+		{"deep dive with auto-compaction", true, 0.85},
+		{"deep dive with auto-compaction off", true, 0},
+		{"default mode with auto-compaction off", false, 0},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			a := &Agent{Context: contextmgr.NewManager(nil, contextmgr.Settings{
 				ContextLimit: 100000, CompactThreshold: tt.threshold, DeepDive: tt.deepDive,
 			})}
-			got := a.systemPromptBase("/w")
-			if !strings.Contains(got, tt.want) {
-				t.Fatalf("prompt does not carry the expected advice:\n%s", got)
+			a.WorkingDir = t.TempDir()
+			a.Messages = []llm.Message{{Role: "user", Content: "hi"}}
+			got := a.systemPromptPrefix()[0].Content
+			for _, advice := range []string{"When context is", "context_pin_last", "History is compacted", "Do not stop or shorten"} {
+				if strings.Contains(got, advice) {
+					t.Fatalf("prompt contains context advice %q", advice)
+				}
 			}
-			other := contextAdviceDeepDive
-			if tt.want == contextAdviceDeepDive {
-				other = contextAdviceDefault
-			}
-			if strings.Contains(got, other) {
-				t.Fatal("prompt carries both advice texts")
+			a.SetDeepDive(!tt.deepDive)
+			if a.systemPromptPrefix()[0].Content != got {
+				t.Fatal("switching summary style changed the system prompt")
 			}
 		})
 	}
 }
 
-// TestSessionAgentContextMode pins that context_mode reaches a session built
-// by the factory: its manager reports DeepDive and its prompt carries the
-// deep-dive advice.
+// Check the session factory, wire prompt, summary prefix and token accounting together.
 func TestSessionAgentContextMode(t *testing.T) {
 	ConfigureSystemPrompt("")
 	t.Cleanup(func() { ConfigureSystemPrompt("") })
@@ -81,19 +73,14 @@ func TestSessionAgentContextMode(t *testing.T) {
 			if got := a.Context.DeepDive(); got != tt.want {
 				t.Fatalf("DeepDive = %v, want %v", got, tt.want)
 			}
-			if got := strings.Contains(a.systemPromptBase("/w"), contextAdviceDeepDive); got != tt.want {
-				t.Fatalf("prompt carries the deep-dive advice = %v, want %v", got, tt.want)
-			}
-			// The wire view and the summarization prefix must carry the same
-			// advice, or the summarization request misses the prompt cache.
 			a.Messages = []llm.Message{{Role: "user", Content: "hi"}}
 			view := a.rebuildView()
 			prefix := a.systemPromptPrefix()
 			if len(view) == 0 || len(prefix) != 1 || view[0].Content != prefix[0].Content {
 				t.Fatal("the view's system message and the summarization prefix differ")
 			}
-			if got := strings.Contains(view[0].Content, contextAdviceDeepDive); got != tt.want {
-				t.Fatalf("view carries the deep-dive advice = %v, want %v", got, tt.want)
+			if !strings.HasPrefix(view[0].Content, SystemPrompt(a.WorkingDir)) {
+				t.Fatal("wire view does not start with the standard prompt")
 			}
 			wire, err := a.prepareMessages(context.Background(), nil)
 			if err != nil {
@@ -102,7 +89,7 @@ func TestSessionAgentContextMode(t *testing.T) {
 			if len(wire) == 0 || wire[0].Content != prefix[0].Content {
 				t.Fatal("the request sent to the model has a different system message")
 			}
-			want := a.Context.SnapshotWithCounts(a.Messages, view, contextmgr.CountTokens(a.Messages)).Used
+			want := a.Context.EstimateTokens(wire) + contextmgr.EstimateToolTokens(a.llmTools())
 			if got := a.ContextStats(context.Background()).Snapshot.Used; got != want {
 				t.Fatalf("ContextStats counts %d tokens, the sent view is %d", got, want)
 			}
@@ -126,6 +113,8 @@ func TestAnnotateCompactionSummaryDeepDive(t *testing.T) {
 		{"default notes the summary", false, []llm.Message{{Role: "user", Content: "first"}, session, req}, 1},
 		{"deep dive leaves the session summary", true, []llm.Message{{Role: "user", Content: "first"}, session, req}, -1},
 		{"deep dive notes the progress summary", true, []llm.Message{{Role: "user", Content: "first"}, session, req, progress}, 3},
+		{"continuation keeps progress", true, []llm.Message{req, progress, {Role: "user", Content: "yes, continue"}}, 1},
+		{"continuation leaves earlier session alone", true, []llm.Message{session, req, {Role: "user", Content: "continue"}}, -1},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -144,33 +133,54 @@ func TestAnnotateCompactionSummaryDeepDive(t *testing.T) {
 	}
 }
 
-// TestSetDeepDive pins that a live switch reaches both the manager and the
-// next prompt, and that it leaves the other context settings alone.
 func TestSetDeepDive(t *testing.T) {
-	ConfigureSystemPrompt("")
-	t.Cleanup(func() { ConfigureSystemPrompt("") })
 	a := &Agent{Context: contextmgr.NewManager(nil, contextmgr.Settings{ContextLimit: 100000, CompactThreshold: 0.85, SmartCompact: true})}
 	a.SetDeepDive(true)
-	if !a.Context.DeepDive() || !strings.Contains(a.systemPromptBase("/w"), contextAdviceDeepDive) {
-		t.Fatal("SetDeepDive(true) did not reach the manager and the prompt")
+	if !a.Context.DeepDive() {
+		t.Fatal("SetDeepDive(true) did not reach the manager")
 	}
 	if !a.Context.SmartCompact() || a.Context.Settings.ContextLimit != 100000 {
 		t.Fatal("SetDeepDive changed other settings")
 	}
 	a.SetDeepDive(false)
-	if a.Context.DeepDive() || strings.Contains(a.systemPromptBase("/w"), contextAdviceDeepDive) {
+	if a.Context.DeepDive() {
 		t.Fatal("SetDeepDive(false) left deep dive on")
 	}
 	(&Agent{}).SetDeepDive(true)
 }
 
-// TestSystemPromptContextAdviceCustomTemplate pins that a custom
-// system_prompt without the default sentence is sent as it is.
-func TestSystemPromptContextAdviceCustomTemplate(t *testing.T) {
+func TestDeepDiveCustomTemplate(t *testing.T) {
 	ConfigureSystemPrompt("Custom agent in {working_dir}")
 	t.Cleanup(func() { ConfigureSystemPrompt("") })
 	a := &Agent{Context: contextmgr.NewManager(nil, contextmgr.Settings{ContextLimit: 100000, CompactThreshold: 0.85, DeepDive: true})}
-	if got := a.systemPromptBase("/x"); got != "Custom agent in /x" {
+	a.WorkingDir = t.TempDir()
+	a.Messages = []llm.Message{{Role: "user", Content: "hi"}}
+	if got := a.systemPromptPrefix()[0].Content; !strings.HasPrefix(got, "Custom agent in "+a.WorkingDir) || strings.Contains(got, "History is compacted") {
 		t.Fatalf("custom prompt = %q", got)
+	}
+}
+
+func TestDeepDiveContinuationKeepsCondensationGuard(t *testing.T) {
+	a := &Agent{Context: contextmgr.NewManager(nil, contextmgr.Settings{DeepDive: true})}
+	req := llm.Message{Role: "user", Content: "Refactor without changing the schema"}
+	a.Messages = []llm.Message{{Role: "user", Content: "first"}, {Role: "assistant", Content: contextmgr.SummaryPrefix + "prior"}, req}
+	a.noteCondensationPublished()
+	a.appendMessage(llm.Message{Role: "user", Content: "yes, continue"})
+	if !a.requestKeptByCondensation() || !layoutKeptRequest(a.Messages) {
+		t.Fatal("continuation lost the protected task")
+	}
+	a.appendMessage(req)
+	if a.requestKeptByCondensation() {
+		t.Fatal("repeating the substantive request must reset the guard")
+	}
+	a.SetDeepDive(false)
+	a.noteCondensationPublished()
+	a.appendMessage(llm.Message{Role: "user", Content: "yes, continue"})
+	if a.requestKeptByCondensation() {
+		t.Fatal("Default must still reset the guard on every user request")
+	}
+	a.noteCondensationPublished()
+	if got := a.compactionGuards.condensationKeptRequest; got != "yes, continue" {
+		t.Fatalf("Default remembered %q instead of the last user turn", got)
 	}
 }

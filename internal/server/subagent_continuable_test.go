@@ -27,7 +27,7 @@ func newContinuableServer(t *testing.T, childProvider func() llm.LLMProvider) (*
 	dir := t.TempDir()
 	stub := newBlockingStub()
 	exec := agent.NewExecutor(dir)
-	ctxMgr := contextmgr.NewManager(stub, contextmgr.Settings{ContextLimit: 1000})
+	ctxMgr := contextmgr.NewManager(stub, contextmgr.Settings{ContextLimit: testContextLimit})
 	a := agent.NewAgent(stub, exec, ctxMgr)
 	store := session.NewStoreWithOptions(true, session.StoreOptions{})
 	a.SessionStore = store
@@ -1491,7 +1491,7 @@ func (p *gateProvider) GenerateResponseStream(ctx context.Context, _ []llm.Messa
 	}
 	return &llm.StreamResult{Content: "gated report"}, nil
 }
-func (p *gateProvider) ModelContextLimit(context.Context) (int, error) { return 1000, nil }
+func (p *gateProvider) ModelContextLimit(_ context.Context) (int, error) { return testContextLimit, nil }
 
 // TestBackgroundSpawnCompletionQueuedUntilParentLive pins the deferred
 // terminal-event delivery: a parent that is orphan-evicted (idle, no viewers)

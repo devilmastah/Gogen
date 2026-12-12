@@ -19,7 +19,8 @@ func TestSmartCompactBaseIsCachedPerRound(t *testing.T) {
 	prov := llmtest.NewMockProvider()
 	a := NewAgent(prov, NewExecutor(t.TempDir()), contextmgr.NewManager(prov, contextmgr.Settings{
 		ContextLimit:         20000,
-		CompactReserveTokens: 0,
+		CompactReserveTokens: 1000,
+		CompactThreshold:     0.85,
 		SmartCompact:         true,
 	}))
 	if !a.smartCompactEnabled() {
@@ -36,6 +37,7 @@ func TestSmartCompactBaseIsCachedPerRound(t *testing.T) {
 		}
 		a.statsMu.Unlock()
 	}
+	a.appendMessage(llm.Message{Role: "user", Content: "hello"})
 	seedCounts()
 
 	// Size the filler from the live budget: the system-prompt + tool overhead
@@ -62,9 +64,34 @@ func TestSmartCompactBaseIsCachedPerRound(t *testing.T) {
 		t.Fatal("StopStream saw a mid-round append: the base must be per-round")
 	}
 
-	// A new round recomputes it, and now the budget is exceeded.
+	// A new round recomputes it. Even above the soft stop a fitting
+	// prompt must get its reserved response before the stream is cut.
 	reset()
+	if h.StopStream() {
+		t.Fatal("cut a new stream before the first token")
+	}
+	h.OnThinkingToken(strings.Repeat("x", 3996))
+	if h.StopStream() {
+		t.Fatal("cut the response inside the reserve")
+	}
+	h.OnToolCallArgsDelta(0, "id", "name", "xxxx")
 	if !h.StopStream() {
 		t.Fatal("the next round must see the new conversation total")
+	}
+
+	// With no automatic summaries, only the physical window should cut
+	// the round. Neither the previous allowance nor generated text persists.
+	a.Context.UpdateSettingsFunc(func(s contextmgr.Settings) contextmgr.Settings {
+		s.CompactThreshold = 0
+		return s
+	})
+	reset()
+	h.OnToken(strings.Repeat("x", 4000))
+	if h.StopStream() {
+		t.Fatal("held space for an automatic summary with threshold zero")
+	}
+	h.OnToken(strings.Repeat("x", 4*a.Context.BudgetLimit()))
+	if !h.StopStream() {
+		t.Fatal("disabled summary also disabled the physical window guard")
 	}
 }

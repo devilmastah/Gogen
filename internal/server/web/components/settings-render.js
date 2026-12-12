@@ -82,6 +82,13 @@ function buildControl(entry) {
 // Builds one `.setting-row` (label + control + optional button/note/reset).
 // A separator is the line between the watch row and the rerank group.
 function buildRow(entry) {
+    // Context overrides are edited via the individual budget labels.
+    if (entry.type === 'overrides') {
+        const note = document.createElement('p');
+        note.id = entry.id;
+        note.className = 'settings-note';
+        return note;
+    }
     if (entry.type === 'separator') {
         const rule = document.createElement('div');
         rule.className = 'settings-separator';
@@ -95,6 +102,13 @@ function buildRow(entry) {
     const inner = document.createElement('div');
     const label = document.createElement('label');
     label.textContent = entry.label;
+    if (entry.pin) {
+        const pin = document.createElement('input');
+        pin.type = 'checkbox';
+        pin.id = 'pin-' + entry.pin;
+        pin.setAttribute('aria-label', 'Pin ' + entry.label);
+        label.prepend(pin, ' ');
+    }
     inner.appendChild(label);
     inner.appendChild(buildControl(entry));
 

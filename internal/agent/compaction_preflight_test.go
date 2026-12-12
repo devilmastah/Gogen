@@ -12,7 +12,7 @@ import (
 
 // newPreflightTestAgent builds an agent with a placeholder context limit;
 // each test derives the real limit from the measured wire overhead so the
-// pre-flight math (estimate vs ContextLimit) is exact regardless of the
+// pre-flight math (estimate vs RequestLimit) is exact regardless of the
 // system prompt / tool set size.
 func newPreflightTestAgent(t *testing.T) (*Agent, *contextmgr.Manager, *countingProvider) {
 	t.Helper()
@@ -29,16 +29,10 @@ func newPreflightTestAgent(t *testing.T) (*Agent, *contextmgr.Manager, *counting
 
 // setLimitOverEstimate derives the context limit so the outgoing estimate
 // (wire overhead + cached message counts, the exact full-view estimate)
-// lands over tokens ABOVE the window: the request would be refused.
+// lands over tokens ABOVE the input budget, inside the response reserve.
 func setLimitOverEstimate(t *testing.T, a *Agent, mgr *contextmgr.Manager, over int) {
 	t.Helper()
-	a.statsMu.RLock()
-	msgTok := 0
-	for _, c := range a.tokenCounts {
-		msgTok += c
-	}
-	a.statsMu.RUnlock()
-	mgr.SetContextLimit(a.wireOverheadTokens() + msgTok - over)
+	mgr.SetContextLimit(a.wireOverheadTokens() + mgr.EstimateTokens(a.Messages) - over + mgr.EffectiveSettings().CompactReserveTokens)
 }
 
 // assertToolProtocol verifies the tool-call/result protocol of an outgoing
@@ -116,8 +110,8 @@ func TestPreflightMidLoopForcedCompaction(t *testing.T) {
 		t.Fatalf("tail end = role %q id %q, want the trailing tool result", m.Role, m.ToolCallID)
 	}
 	assertToolProtocol(t, view)
-	if est := a.outgoingViewEstimate(view); est >= mgr.ContextLimit() {
-		t.Fatalf("estimate after forced compaction = %d, want < limit %d", est, mgr.ContextLimit())
+	if est := a.outgoingViewEstimate(view); est >= mgr.RequestLimit() {
+		t.Fatalf("estimate after forced compaction = %d, want < limit %d", est, mgr.RequestLimit())
 	}
 }
 
@@ -158,8 +152,8 @@ func TestPreflightMidLoopPinnedTailProtocol(t *testing.T) {
 		t.Fatalf("tail end = role %q id %q, want the pinned tool result", m.Role, m.ToolCallID)
 	}
 	assertToolProtocol(t, view)
-	if est := a.outgoingViewEstimate(view); est >= mgr.ContextLimit() {
-		t.Fatalf("estimate after forced compaction = %d, want < limit %d", est, mgr.ContextLimit())
+	if est := a.outgoingViewEstimate(view); est >= mgr.RequestLimit() {
+		t.Fatalf("estimate after forced compaction = %d, want < limit %d", est, mgr.RequestLimit())
 	}
 }
 
@@ -185,8 +179,8 @@ func TestPreflightCappingOnlyNoLLMCall(t *testing.T) {
 	setLimitOverEstimate(t, a, mgr, 50)
 
 	view := a.rebuildView()
-	if est := a.outgoingViewEstimate(view); est < mgr.ContextLimit() {
-		t.Fatalf("setup: estimate %d not over limit %d", est, mgr.ContextLimit())
+	if est := a.outgoingViewEstimate(view); est < mgr.RequestLimit() || est >= mgr.ContextLimit() {
+		t.Fatalf("setup: estimate %d outside the response reserve [%d, %d)", est, mgr.RequestLimit(), mgr.ContextLimit())
 	}
 	out, _ := a.preflightForcedCompact(context.Background(), nil, view)
 
@@ -199,8 +193,8 @@ func TestPreflightCappingOnlyNoLLMCall(t *testing.T) {
 	if len(a.Messages[2].Content) > 1000 {
 		t.Fatalf("tool body = %d bytes, want capped at 1000", len(a.Messages[2].Content))
 	}
-	if est := a.outgoingViewEstimate(out); est >= mgr.ContextLimit() {
-		t.Fatalf("estimate after capping = %d, want < limit %d", est, mgr.ContextLimit())
+	if est := a.outgoingViewEstimate(out); est >= mgr.RequestLimit() {
+		t.Fatalf("estimate after capping = %d, want < limit %d", est, mgr.RequestLimit())
 	}
 }
 
@@ -274,6 +268,9 @@ func TestPreflightDegenerateWindowNoOp(t *testing.T) {
 // count re-arms the attempt.
 func TestPreflightProgressGuardSuppressesRetry(t *testing.T) {
 	a, mgr, provider := newPreflightTestAgent(t)
+	// Leave enough space for the flattened summary request. A tiny
+	// summary budget would truncate the middle locally after the failure.
+	a.ProjectGuidelines = strings.Repeat("rule ", 2000)
 	a.appendMessage(llm.Message{Role: "user", Content: "hello"})
 	a.appendMessage(llm.Message{Role: "user", Content: textOfTokens(t, 400)})
 	a.appendMessage(llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "call_1", Name: "search_code", Args: map[string]any{"pattern": "x"}}}})
@@ -337,8 +334,7 @@ func TestPreflightBelowLimitNoOp(t *testing.T) {
 // TestPreflightStillOverHandsOff pins the still-over hand-off: when the
 // forced compaction succeeds (the result strictly shrinks) but the request
 // still does not fit the window (the preserved head alone is most of the
-// deficit), the view is sent as-is — Phase 0e (last-resort condensation)
-// and Phase 3 (provider-refusal recovery) own that state.
+// deficit), the view is returned as-is for the final send check.
 func TestPreflightStillOverHandsOff(t *testing.T) {
 	a, mgr, provider := newPreflightTestAgent(t)
 	a.appendMessage(llm.Message{Role: "user", Content: "hello"})
@@ -364,7 +360,7 @@ func TestPreflightStillOverHandsOff(t *testing.T) {
 	if margin <= 0 {
 		t.Fatalf("setup: middle %d not large enough for the framed summary %d", middleTok, framedTok)
 	}
-	mgr.SetContextLimit(a.wireOverheadTokens() + msgTok - margin)
+	mgr.SetContextLimit(a.wireOverheadTokens() + msgTok - margin + mgr.EffectiveSettings().CompactReserveTokens)
 
 	view, _ := a.prepareMessages(context.Background(), nil)
 
@@ -380,7 +376,7 @@ func TestPreflightStillOverHandsOff(t *testing.T) {
 		t.Fatalf("second message = %q, want a compaction summary", a.Messages[1].Content)
 	}
 	// ...but the request still does not fit: handed off as-is.
-	if est := a.outgoingViewEstimate(view); est < mgr.ContextLimit() {
-		t.Fatalf("estimate after forced compaction = %d, want >= limit %d (still-over hand-off)", est, mgr.ContextLimit())
+	if est := a.outgoingViewEstimate(view); est < mgr.RequestLimit() {
+		t.Fatalf("estimate after forced compaction = %d, want >= limit %d (still-over hand-off)", est, mgr.RequestLimit())
 	}
 }

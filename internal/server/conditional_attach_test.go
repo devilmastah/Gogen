@@ -93,7 +93,7 @@ func (s *conditionalStub) GenerateResponseStream(ctx context.Context, _ []llm.Me
 	return &llm.StreamResult{Content: "done"}, nil
 }
 
-func (s *conditionalStub) ModelContextLimit(_ context.Context) (int, error) { return 1000, nil }
+func (s *conditionalStub) ModelContextLimit(_ context.Context) (int, error) { return testContextLimit, nil }
 func (s *conditionalStub) SetThinkingLevel(string)                          {}
 func (s *conditionalStub) ListModels(_ context.Context) ([]llm.ModelInfo, error) {
 	return nil, nil
@@ -105,7 +105,7 @@ func newConditionalServer(t *testing.T, stub llm.LLMProvider) (*Server, *agent.A
 	t.Helper()
 	dir := t.TempDir()
 	exec := agent.NewExecutor(dir)
-	ctxMgr := contextmgr.NewManager(stub, contextmgr.Settings{ContextLimit: 1000})
+	ctxMgr := contextmgr.NewManager(stub, contextmgr.Settings{ContextLimit: testContextLimit})
 	a := agent.NewAgent(stub, exec, ctxMgr)
 	s := newTestServer(t, a, &config.Config{})
 	return s, a

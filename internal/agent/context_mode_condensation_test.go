@@ -139,8 +139,11 @@ func TestToolRoundPreflightCondensesWithoutSummarizing(t *testing.T) {
 	if a.smartCompactEnabled() {
 		t.Fatal("test setup: smart compact is on")
 	}
-	if a.outgoingViewEstimate(a.rebuildView()) < ctxMgr.ContextLimit() {
-		t.Fatal("test setup: estimate under the window")
+	// Leave room for the actual system/tool prefix and a condensed head,
+	// but not the original head. Prompt changes must not shift this fixture.
+	setLimitOverEstimate(t, a, ctxMgr, 1000)
+	if a.outgoingViewEstimate(a.rebuildView()) < ctxMgr.RequestLimit() {
+		t.Fatal("test setup: estimate under the input budget")
 	}
 	if !a.leaveForCondensation() {
 		t.Fatal("test setup: the head would not be condensed")
@@ -319,7 +322,8 @@ func TestSmartCompactThenPreflightCondensesTheTool(t *testing.T) {
 	a.appendMessage(llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "call_1", Name: "read_file"}}})
 	a.appendMessage(llm.Message{Role: "tool", ToolCallID: "call_1", Content: toolBody})
 	_ = a.ContextStats(context.Background())
-	if a.outgoingViewEstimate(a.rebuildView()) < ctxMgr.ContextLimit() {
+	setLimitOverEstimate(t, a, ctxMgr, 1000)
+	if a.outgoingViewEstimate(a.rebuildView()) < ctxMgr.RequestLimit() {
 		t.Fatal("test setup: estimate under the window")
 	}
 	res := &llm.StreamResult{ToolCalls: []llm.ToolCall{{
@@ -350,7 +354,7 @@ func TestSmartCompactThenPreflightCondensesTheTool(t *testing.T) {
 	if !condensed {
 		t.Fatal("the next setup did not condense the tool result")
 	}
-	if est := a.outgoingViewEstimate(out); est >= ctxMgr.ContextLimit() {
+	if est := a.outgoingViewEstimate(out); est >= ctxMgr.RequestLimit() {
 		t.Fatalf("estimate %d still over the window", est)
 	}
 }
@@ -784,8 +788,8 @@ func TestDeepDiveProgressCancelDropsBoth(t *testing.T) {
 }
 
 // TestCondensationSuccessClearsTheEmergencyGuard pins a published
-// condensation. The emergency guard is cleared. The total can still be
-// at the hard limit, and the view is under the window, so the emergency
+// condensation. The emergency guard is cleared. The view leaves the
+// response reserve intact, so the emergency
 // tier does not run and does not start a wait. A tool result does not
 // forget the request or re-open the tier. A new user request does,
 // including the same text.
@@ -798,8 +802,9 @@ func TestCondensationSuccessClearsTheEmergencyGuard(t *testing.T) {
 	a.appendMessage(llm.Message{Role: "assistant", Content: "note"})
 	a.appendMessage(llm.Message{Role: "user", Content: request})
 	_ = a.ContextStats(context.Background())
-	if a.outgoingViewEstimate(a.rebuildView()) < ctxMgr.ContextLimit() {
-		t.Fatal("test setup: estimate under the window")
+	setLimitOverEstimate(t, a, ctxMgr, 1000)
+	if a.outgoingViewEstimate(a.rebuildView()) < ctxMgr.RequestLimit() {
+		t.Fatal("test setup: estimate under the input budget")
 	}
 	if !a.leaveForCondensation() {
 		t.Fatalf("test setup: the head would not be condensed (estimate %d, limit %d)", a.outgoingViewEstimate(a.rebuildView()), ctxMgr.ContextLimit())
@@ -815,12 +820,12 @@ func TestCondensationSuccessClearsTheEmergencyGuard(t *testing.T) {
 	if !hasContent(a.Messages, request) {
 		t.Fatal("condensation was followed by a summary of the request")
 	}
-	if a.outgoingViewEstimate(view) >= ctxMgr.ContextLimit() {
-		t.Fatal("condensation left the view over the window")
+	if a.outgoingViewEstimate(view) >= ctxMgr.RequestLimit() {
+		t.Fatal("condensation used the response reserve")
 	}
 	total := a.compactionTokenTotal()
-	if total < ctxMgr.HardLimit() {
-		t.Fatalf("test setup: total %d is under the hard limit %d, so the kept count is not what blocks the emergency tier", total, ctxMgr.HardLimit())
+	if a.emergencyCompactDue(ctxMgr.HardLimit()) {
+		t.Fatal("the kept request did not block the emergency tier for a fitting view")
 	}
 	if _, guard := compactState(a); guard != 0 {
 		t.Fatalf("emergency guard = %d, want 0", guard)

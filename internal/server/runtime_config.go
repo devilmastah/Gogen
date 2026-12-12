@@ -47,6 +47,7 @@ func (s *Server) handleWSRuntimeConfig(ws *wsConn, msg WSMessage) {
 	}
 	r := s.ws.GetRuntimeConfig()
 	var restartChanged []string
+	var contextFields []func(*contextmgr.Settings, *config.Config)
 	for name := range seen {
 		f := configFields[name]
 		raw := f.fromMsg(&msg)
@@ -59,16 +60,20 @@ func (s *Server) handleWSRuntimeConfig(ws *wsConn, msg WSMessage) {
 			return
 		}
 		f.set(&r, raw)
+		if f.setContext != nil {
+			contextFields = append(contextFields, f.setContext)
+		}
 		if f.restartDisplay != "" {
 			restartChanged = append(restartChanged, f.restartDisplay)
 		}
 	}
 	s.ws.SetRuntimeConfig(r)
 
-	// Apply to the runtime targets (live tier only). Each field's applyLive
-	// closure names its target (executor, process globals, per-session
-	// context managers, session store); the per-field context merge only
-	// takes the fields this request named.
+	// Publish budget values and their pin list together. An explicit limit
+	// edit then runs under the newly selected mode, regardless of map order.
+	if len(contextFields) != 0 {
+		s.applyContextFields(&r, contextFields)
+	}
 	for name := range seen {
 		if f := configFields[name]; f.applyLive != nil {
 			f.applyLive(s, &r)
@@ -91,33 +96,31 @@ func (s *Server) handleWSRuntimeConfig(ws *wsConn, msg WSMessage) {
 	}
 }
 
-// applyContextField pushes ONE live context setting (the copy closure from
-// the field registry) to every live session's context manager, merging:
-// only the field copy takes from r, everything else keeps the session's
-// CURRENT values (each manager's SettingsSnapshot). A wholesale replace
-// would clobber per-session state — most notably a restored session's
-// resolved ContextLimit (set via SetContextLimit on restore, which is not a
-// manual limit): changing only compact_threshold must not reset a restored
-// session's limit back to provider resolution. All Manager methods are
-// internally synchronized, so no turn locks are needed.
-//
-// The copy closure is passed in rather than looked up in configFields: a
-// reference from the registry builder to a function that ranges over
-// configFields would be a package-initialization cycle.
-func (s *Server) applyContextField(r *config.Config, copy func(next *contextmgr.Settings, r *config.Config)) {
+// Merge only the requested fields under each manager's lock. Replacing the
+// whole settings struct would overwrite that session's detected window.
+func (s *Server) applyContextFields(r *config.Config, fields []func(*contextmgr.Settings, *config.Config)) {
 	for _, rt := range s.registry.runtimes() {
 		if rt.agent.Context == nil {
 			continue
 		}
-		// UpdateSettingsFunc merges against the CURRENT settings under one
-		// lock, so two concurrent single-field pushes for the same session
-		// cannot interleave and silently revert each other (the old
-		// snapshot-then-update pair was not atomic).
 		rt.agent.Context.UpdateSettingsFunc(func(cur contextmgr.Settings) contextmgr.Settings {
-			copy(&cur, r)
+			for _, set := range fields {
+				set(&cur, r)
+			}
 			return cur
 		})
 	}
+}
+
+// toolOutputCap keeps the local call sites short; the mode rules live on config.
+func toolOutputCap(r *config.Config) int {
+	return r.ToolOutputCap()
+}
+
+// The executor is shared across models. Don't truncate at an inactive
+// manual cap before a session can apply its own adaptive result budget.
+func (s *Server) applyToolOutputCap(r *config.Config) {
+	s.ws.Exec.SetMaxToolOutputBytes(toolOutputCap(r))
 }
 
 // applyAgentInstructionsToAll pushes the agent_instructions flag to every

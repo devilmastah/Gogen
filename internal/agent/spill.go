@@ -125,8 +125,28 @@ func (a *Agent) commandSpillTarget(tool string) *spill.Target {
 //
 // a.Context must be non-nil.
 func (a *Agent) capToolResult(tool, result string) string {
-	limit := a.Context.SettingsSnapshot().MaxToolResultBytes
-	if limit <= 0 || len(result) <= limit || alreadyPartial(result) {
+	limit := a.Context.EffectiveSettings().MaxToolResultBytes
+	if limit <= 0 || len(result) <= limit {
+		return result
+	}
+	if paths := spill.LocatorPaths(result); len(paths) > 0 {
+		// A command may already have spilled at a larger executor cap.
+		// Keep its original locator intact without reading or saving it again.
+		at := strings.Index(result, spill.LocatorMarker+paths[0])
+		start := strings.LastIndexByte(result[:at], '\n')
+		end := len(result)
+		if i := strings.IndexByte(result[at:], '\n'); i >= 0 {
+			end = at + i + 1
+		}
+		locator := result[max(0, start):end]
+		if room := limit - len(locator); room > 0 {
+			return contextmgr.TruncateHeadTail(result[:max(0, start)]+result[end:], contextmgr.TruncateHeadTailOptions{
+				HeadBytes: room - room/3, TailBytes: room/3, Marker: locator, ForceMarker: true,
+			})
+		}
+		return contextmgr.TruncateRuneSafe(locator, limit)
+	}
+	if contextmgr.HasTruncatedTail(result) {
 		return a.Context.TruncateToolResult(result)
 	}
 	store := a.spillStore()

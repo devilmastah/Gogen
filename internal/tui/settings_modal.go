@@ -45,6 +45,7 @@ type settingsEdit struct {
 type settingsSpan struct {
 	x0, x1 int
 	value  string
+	pin    bool
 }
 
 // settingsDisplayRow is one rendered line of the panel: either a group header
@@ -177,9 +178,18 @@ func (m *Model) settingsContent() ([]styleLine, map[int]int, map[int][]settingsS
 	rowAt := make(map[int]int, visible)
 	spans := make(map[int][]settingsSpan, len(settingsTable))
 
+	title, warning, hint := "Settings", "", ""
+	if i := m.settingsCursor; i >= 0 && i < len(settingsTable) && settingsTable[i].group == "Context" {
+		budget := m.settingsBudget()
+		if summary := contextBudgetSummary(budget); summary != "" {
+			title += " · " + summary
+		}
+		warning = singleRow(budget.ContextHint)
+		hint = contextSettingHint(settingsTable[i], &cfg, budget)
+	}
 	out := make([]styleLine, 0, visible+4)
-	out = append(out, styleLine{text: "Settings", highlight: true})
-	out = append(out, styleLine{text: ""})
+	out = append(out, styleLine{text: title, highlight: true})
+	out = append(out, styleLine{text: warning})
 
 	end := min(len(rows), m.settingsScroll+visible)
 	if m.settingsScroll > 0 {
@@ -205,7 +215,7 @@ func (m *Model) settingsContent() ([]styleLine, map[int]int, map[int][]settingsS
 	// Status line (validation hint / save result), then the footer.
 	status := m.settingsStatus
 	if status == "" {
-		status = " "
+		status = hint
 	}
 	out = append(out,
 		styleLine{text: ansiDimOn + "  " + status + ansiReset, preStyled: true},
@@ -265,17 +275,55 @@ func (m *Model) settingsRowLine(rowIdx int, cfg config.Config) (string, []settin
 	}
 
 	value := row.get(&cfg)
+	x := settingsValueX
+	var spans []settingsSpan
+	if row.managedBudget() {
+		switch contextManagement(cfg.ContextManagement) {
+		case "auto":
+			b.WriteString(ansiDimOn + m.adaptiveValue(row) + ansiReset)
+			return b.String(), nil
+		case "custom":
+			pinned := row.pinned(&cfg)
+			action := "[p unpin]"
+			if !pinned {
+				live := m.adaptiveValue(row) + "  "
+				b.WriteString(live)
+				x += cellWidth(live)
+				if row.key == "contextLimit" {
+					if !m.settingsBudget().LimitResolved {
+						b.WriteString("[e set limit]")
+						return b.String(), nil
+					}
+					action = "[p pin detected]"
+				} else {
+					if value == "" && row.kind == settingsOnOff {
+						value = row.allowed[0]
+					}
+					action = "[p pin " + settingsDisplayValue(row, value) + "]"
+				}
+			}
+			spans = append(spans, settingsSpan{x0: x, x1: x + cellWidth(action), pin: true})
+			b.WriteString(ansiCyanOn + action + ansiReset)
+			if !pinned {
+				return b.String(), spans
+			}
+			b.WriteString("  ")
+			x += cellWidth(action) + 2
+		case "manual":
+			if row.key == "contextLimit" && cfg.ContextLimit == 0 {
+				b.WriteString("0  (" + m.adaptiveValue(row) + ")")
+				return b.String(), nil
+			}
+		}
+	}
 	if len(row.allowed) == 0 {
-		// Text-like row: the value is one editable field, no chips.
 		b.WriteString(settingsDisplayValue(row, value))
-		return b.String(), nil
+		return b.String(), spans
 	}
 
 	// Enum/on-off row: one chip per allowed value, the active one bracketed.
 	// Brackets (not colour) mark the active value so the panel stays readable
 	// under NO_COLOR, and the x-spans drive mouse hit-testing.
-	x := settingsValueX
-	var spans []settingsSpan
 	for i, a := range row.allowed {
 		if i > 0 {
 			b.WriteString("  ")
@@ -341,6 +389,10 @@ func (m *Model) closeSettings() tea.Cmd {
 	m.settingsStatus = ""
 	m.persistSettings()
 	m.modal = ModalNone
+	if m.settingsContextChanged {
+		m.settingsContextChanged = false
+		return m.requestContextStats()
+	}
 	return nil
 }
 
@@ -386,10 +438,20 @@ func (m *Model) commitSetting(rowIdx int, raw string) bool {
 		return false
 	}
 	cfg := m.settingsRuntimeConfig()
+	if row.managedBudget() && contextManagement(cfg.ContextManagement) == "auto" {
+		m.settingsStatus = "Choose Custom or Manual to edit this budget."
+		return false
+	}
 	row.set(&cfg, value)
+	if row.override != "" && contextManagement(cfg.ContextManagement) == "custom" {
+		row.setPin(&cfg, true)
+	}
 	m.storeSettingsRuntimeConfig(cfg)
 	applySetting(newSettingsHost(m), row.key, &cfg)
 	m.settingsDirty = true
+	if row.group == "Context" {
+		m.settingsContextChanged = true
+	}
 	if row.forceSecrets {
 		// The user typed a secret: the persist that follows must write it (the
 		// file did not store one before, so the unforced policy would drop it).
@@ -458,6 +520,10 @@ func (m *Model) beginSettingsEdit(rowIdx int) {
 	}
 	row := settingsTable[rowIdx]
 	cfg := m.settingsRuntimeConfig()
+	if row.managedBudget() && contextManagement(cfg.ContextManagement) == "auto" {
+		m.settingsStatus = "Choose Custom or Manual to edit this budget."
+		return
+	}
 	seed := []rune(row.get(&cfg))
 	if row.kind == settingsSecret {
 		// Never put a stored key on screen, and never round-trip it through the
@@ -522,6 +588,8 @@ func (m *Model) handleSettingsKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 	case "e":
 		m.beginSettingsEdit(m.settingsCursor)
+	case "p":
+		m.toggleContextPin(m.settingsCursor)
 	case "s":
 		m.settingsDirty = true // an explicit save always writes
 		if m.persistSettings() {
@@ -689,7 +757,11 @@ func (m *Model) handleSettingsMouse(ev mouseEvent) bool {
 		row := settingsTable[idx]
 		for _, s := range spans[idx] {
 			if relX >= s.x0 && relX < s.x1 {
-				m.commitSetting(idx, s.value)
+				if s.pin {
+					m.toggleContextPin(idx)
+				} else {
+					m.commitSetting(idx, s.value)
+				}
 				return true
 			}
 		}

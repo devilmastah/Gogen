@@ -174,7 +174,8 @@ func TestColdCacheNormalTierLeavesTheHead(t *testing.T) {
 	a.appendMessage(llm.Message{Role: "assistant", Content: "note"})
 	a.appendMessage(llm.Message{Role: "user", Content: request})
 	_ = a.ContextStats(context.Background())
-	if a.outgoingViewEstimate(a.rebuildView()) < ctxMgr.ContextLimit() {
+	setLimitOverEstimate(t, a, ctxMgr, 1000)
+	if a.outgoingViewEstimate(a.rebuildView()) < ctxMgr.RequestLimit() {
 		t.Fatal("test setup: estimate under the window")
 	}
 	if !a.leaveForCondensation() {
@@ -289,7 +290,8 @@ func TestStillOverBackoffFollowsTheDeadline(t *testing.T) {
 			a.appendMessage(llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "call_1", Name: "read_file"}}})
 			a.appendMessage(llm.Message{Role: "tool", ToolCallID: "call_1", Content: toolBody})
 			_ = a.ContextStats(context.Background())
-			if a.outgoingViewEstimate(a.rebuildView()) < ctxMgr.ContextLimit() {
+			setLimitOverEstimate(t, a, ctxMgr, 1000)
+			if a.outgoingViewEstimate(a.rebuildView()) < ctxMgr.RequestLimit() {
 				t.Fatal("test setup: estimate under the window")
 			}
 			if !a.leaveForCondensation() {
@@ -617,10 +619,11 @@ func TestForcedSummaryNoShrinkRecordsOneWait(t *testing.T) {
 }
 
 // TestThresholdZeroSkipsTiersAndKeepsPreflight pins compact_threshold 0.
-// Neither tier calls the summarizer under the window. Preflight still
-// runs when the view is over the window.
+// Neither tier calls the summarizer under the input budget. Preflight still
+// runs when the view uses the response reserve, and again when it is over
+// the full window.
 func TestThresholdZeroSkipsTiersAndKeepsPreflight(t *testing.T) {
-	t.Run("under the window", func(t *testing.T) {
+	t.Run("under the input budget", func(t *testing.T) {
 		a, ctxMgr, provider := newEmergencyTestAgent(t, false)
 		s := ctxMgr.SettingsSnapshot()
 		s.CompactThreshold = 0
@@ -630,8 +633,8 @@ func TestThresholdZeroSkipsTiersAndKeepsPreflight(t *testing.T) {
 		a.appendMessage(llm.Message{Role: "assistant", Content: "note"})
 		a.appendMessage(llm.Message{Role: "user", Content: "latest"})
 		_ = a.ContextStats(context.Background())
-		if a.outgoingViewEstimate(a.rebuildView()) >= ctxMgr.ContextLimit() {
-			t.Fatal("test setup: estimate is over the window")
+		if a.outgoingViewEstimate(a.rebuildView()) >= ctxMgr.RequestLimit() {
+			t.Fatal("test setup: estimate is over the input budget")
 		}
 		if a.Context.AutoCompactEnabled() {
 			t.Fatal("test setup: auto-compact is on")
@@ -648,6 +651,35 @@ func TestThresholdZeroSkipsTiersAndKeepsPreflight(t *testing.T) {
 		}
 	})
 
+	t.Run("inside the response reserve", func(t *testing.T) {
+		a, ctxMgr, provider := newEmergencyTestAgent(t, false)
+		s := ctxMgr.SettingsSnapshot()
+		s.CompactThreshold = 0
+		ctxMgr.UpdateSettings(s)
+		a.appendMessage(llm.Message{Role: "user", Content: "hello"})
+		a.appendMessage(llm.Message{Role: "assistant", Content: textOfTokens(t, 3000)})
+		a.appendMessage(llm.Message{Role: "user", Content: "latest"})
+		_ = a.ContextStats(context.Background())
+		setLimitOverEstimate(t, a, ctxMgr, 500)
+		est := a.outgoingViewEstimate(a.rebuildView())
+		if est < ctxMgr.RequestLimit() || est >= ctxMgr.BudgetLimit() {
+			t.Fatalf("test setup: estimate %d outside response reserve [%d, %d)", est, ctxMgr.RequestLimit(), ctxMgr.BudgetLimit())
+		}
+		if a.Context.AutoCompactEnabled() {
+			t.Fatal("test setup: auto-compact is on")
+		}
+
+		if _, err := a.prepareMessages(context.Background(), nil); err != nil {
+			t.Fatal(err)
+		}
+		if calls := atomic.LoadInt64(&provider.calls); calls == 0 {
+			t.Fatal("preflight made no summarizer call for a reserve-zone request")
+		}
+		if est := a.outgoingViewEstimate(a.rebuildView()); est >= ctxMgr.RequestLimit() {
+			t.Fatalf("estimate %d still over the input budget %d", est, ctxMgr.RequestLimit())
+		}
+	})
+
 	t.Run("over the window", func(t *testing.T) {
 		a, ctxMgr, provider := newEmergencyTestAgent(t, false)
 		s := ctxMgr.SettingsSnapshot()
@@ -657,7 +689,7 @@ func TestThresholdZeroSkipsTiersAndKeepsPreflight(t *testing.T) {
 		a.appendMessage(llm.Message{Role: "assistant", Content: strings.Repeat("x", 8000)})
 		a.appendMessage(llm.Message{Role: "user", Content: strings.Repeat("x", 200000)})
 		_ = a.ContextStats(context.Background())
-		if a.outgoingViewEstimate(a.rebuildView()) < ctxMgr.ContextLimit() {
+		if a.outgoingViewEstimate(a.rebuildView()) < ctxMgr.BudgetLimit() {
 			t.Fatal("test setup: estimate under the window")
 		}
 

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"strconv"
 	"strings"
 	"time"
 
@@ -97,7 +96,7 @@ func (a *Agent) prepareMessages(ctx context.Context, h *llm.StreamHandlers) ([]l
 		a.Context.EnsureContextLimit(ctx)
 		// Compact at a user-message boundary. Compacting while a tool
 		// call is still pending can drop that call. A tool result means
-		// the call already finished. Smart compact (off by default) also
+		// the call already finished. Smart compact, when enabled, also
 		// compacts then, once the conversation is over the compact budget,
 		// so a long tool loop does not start another think against a full
 		// window. Off keeps the user-message boundary only.
@@ -130,13 +129,13 @@ func (a *Agent) prepareMessages(ctx context.Context, h *llm.StreamHandlers) ([]l
 	// ArgsStabilized is persisted and we skip already-stable messages.
 	a.stabilizeToolArgs()
 
-	view = buildSystemView(view, a.systemPromptBase(a.WorkingDir), a.ProjectFilePath, a.EffectiveGuidelines(), a.ensureProjectProfile(), a.Mode, a.mcpToolHint())
+	view = buildSystemView(view, SystemPrompt(a.WorkingDir), a.ProjectFilePath, a.EffectiveGuidelines(), a.ensureProjectProfile(), a.Mode, a.mcpToolHint())
 
 	// Pre-flight: verify the actual outgoing request fits the context
 	// window, compacting in place when it would be refused. The boundary
 	// check above only sees growth at conversation boundaries; tool
 	// results appended mid-loop can push the request past the window
-	// between boundaries, and nothing else verifies the outgoing view.
+	// between boundaries. runTurn checks the result before sending.
 	view, err := a.preflightForcedCompact(ctx, h, view)
 	if err != nil {
 		return nil, err
@@ -146,47 +145,39 @@ func (a *Agent) prepareMessages(ctx context.Context, h *llm.StreamHandlers) ([]l
 	return view, nil
 }
 
-// preflightRecheckMargin is how far below the context limit the cached
-// total may be before the pre-flight check skips the full view
-// tokenization. The cached total (compactionTokenTotal) and the full view
-// estimate use the same accounting (per-message counts + wire overhead, or
-// the provider's exact prompt_tokens baseline), so a total this far under
-// the limit cannot reach it; only within the margin is the view
-// tokenized for real. The margin trades a rare redundant tokenization
-// against a missed refusal — the provider remains the source of truth.
+// Recheck the actual view when cached counts approach the input budget.
 const preflightRecheckMargin = 2000
 
-// outgoingViewEstimate estimates the wire token cost of the outgoing
-// request: the actual view slice (system prompt + canonical history) plus
-// the tool definitions. A cheap pre-check (compactionTokenTotal) skips the
-// full view tokenization when the conversation is comfortably under the
-// limit — tokenizing a large view on every round is too slow; only within
-// preflightRecheckMargin of the limit (or on an incomplete count cache) is
-// the view tokenized for real. The estimates are approximate (cl100k vs
-// the provider's tokenizer): the provider is the source of truth, and
-// Phase 3 recovers from a refusal that slips through.
+// outgoingViewEstimate checks both the current wire view and the provider's
+// last prompt count plus new messages. A local recheck must never discount
+// a larger provider count, or add the wire prefix to it a second time.
 func (a *Agent) outgoingViewEstimate(view []llm.Message) int {
 	if a.Context == nil {
 		return 0
 	}
-	if total := a.compactionTokenTotal(); total >= 0 && total < a.Context.ContextLimit()-preflightRecheckMargin {
-		return total
+	snap := a.snapshotBaselineState()
+	provider := snap.providerTotal(a.Context)
+	if snap.complete {
+		local := snap.cachedLocalTotal(a.wireOverheadTokens())
+		if local < a.Context.RequestLimit()-preflightRecheckMargin {
+			return max(local, provider)
+		}
 	}
-	return a.Context.EstimateTokens(view) + contextmgr.EstimateToolTokens(a.llmTools())
+	local := a.Context.EstimateTokens(view) + contextmgr.EstimateToolTokens(a.llmTools())
+	return max(local, provider)
 }
 
 // rebuildView builds the LLM view from canonical history (system prompt and
 // enrichment folded in), the same call prepareMessages makes.
 func (a *Agent) rebuildView() []llm.Message {
-	return buildSystemView(a.Messages, a.systemPromptBase(a.WorkingDir), a.ProjectFilePath, a.EffectiveGuidelines(), a.ensureProjectProfile(), a.Mode, a.mcpToolHint())
+	return buildSystemView(a.Messages, SystemPrompt(a.WorkingDir), a.ProjectFilePath, a.EffectiveGuidelines(), a.ensureProjectProfile(), a.Mode, a.mcpToolHint())
 }
 
 // preflightForcedCompact verifies that the outgoing view fits the context
 // window and, when the request would be refused, runs an emergency forced
 // compaction in place. It is the last local check before the request
-// leaves: it fires only at/above the context limit (the hard window, where
-// the alternative is a refused request), never at the compaction budget —
-// the boundary tiers own everything below it. The estimates are
+// leaves: it fires at the input limit (the window less the response
+// reserve), never at the routine compaction threshold. The estimates are
 // approximate, so the provider remains the source of truth: Phase 3
 // recovers from a refusal that slips through.
 //
@@ -198,7 +189,7 @@ func (a *Agent) rebuildView() []llm.Message {
 // (compact_last_resort=error) the hand-off returns the actionable
 // diagnostic as the error instead of letting the provider refuse the
 // request; in condense mode a failed condensation leaves the view as-is
-// (the provider refusal remains the diagnostic, wrapped by Phase 3).
+// for the final send check in runTurn.
 //
 // The forced compaction is two-stage:
 //  1. Cap oversized tool results (EnsureToolResultsCapped) — a model-free
@@ -214,9 +205,7 @@ func (a *Agent) rebuildView() []llm.Message {
 //
 // Two guards keep the check from hot-looping: a degenerate window (the
 // limit does not exceed the wire overhead alone) can never fit any
-// request, so the check stays out of the way — that state is Phase 0e's
-// (last-resort condensation) or a misconfiguration, and the provider
-// refusal is the diagnostic; and the emergency progress guard
+// request, so the check leaves history intact; and the emergency progress guard
 // (compactionGuards.emergency) suppresses a summarization retry at an
 // unchanged message count after a failed or aborted attempt (a retry
 // would hit the same failure) — growth past that count re-arms it, as in
@@ -232,15 +221,14 @@ func (a *Agent) preflightForcedCompact(ctx context.Context, h *llm.StreamHandler
 	if a.Context == nil {
 		return view, nil
 	}
-	limit := a.Context.ContextLimit()
-	if limit <= 0 || a.outgoingViewEstimate(view) < limit {
+	limit := a.Context.RequestLimit()
+	if a.outgoingViewEstimate(view) < limit {
 		return view, nil
 	}
 	// A degenerate window (the limit does not exceed the wire overhead
 	// alone) can never fit any request — the system prompt and tool
 	// definitions ride on every request — so no local strategy can help
-	// and the check stays out of the way: the provider refusal is the
-	// diagnostic.
+	// and runTurn will report the budget issue without sending the view.
 	if limit <= a.wireOverheadTokens() {
 		return view, nil
 	}
@@ -407,10 +395,7 @@ func (a *Agent) leaveForCondensation() bool {
 	if a.Context.CompactLastResort() != "condense" {
 		return false
 	}
-	limit := a.Context.ContextLimit()
-	if limit <= 0 {
-		return false
-	}
+	limit := a.Context.RequestLimit()
 	total := a.outgoingViewEstimate(a.rebuildView())
 	if total < limit {
 		return false
@@ -438,8 +423,7 @@ func (a *Agent) finishStillOver(err error) {
 	if a == nil || a.Context == nil {
 		return
 	}
-	limit := a.Context.ContextLimit()
-	if limit <= 0 || a.outgoingViewEstimate(a.rebuildView()) < limit {
+	if a.outgoingViewEstimate(a.rebuildView()) < a.Context.RequestLimit() {
 		return
 	}
 	a.statsMu.RLock()
@@ -466,11 +450,19 @@ func (a *Agent) finishStillOver(err error) {
 // normal-turn pass that preserves the data is capToolResultsForTurn.
 func (a *Agent) capToolResultsForCompact() bool {
 	a.statsMu.Lock()
-	capped := a.Context.EnsureToolResultsCapped(a.Messages)
+	// Rewriting an older result invalidates the provider count. Capping
+	// only new results must not discard a high count for the prefix.
+	prefix := min(a.apiBaselineMsgCount, len(a.Messages))
+	capped := prefix > 0 && a.Context.EnsureToolResultsCapped(a.Messages[:prefix])
+	if capped {
+		a.apiBaselineMsgCount, a.apiBaselinePromptTokens = 0, 0
+	}
+	capped = a.Context.EnsureToolResultsCapped(a.Messages[prefix:]) || capped
 	if capped {
 		// Tool bodies were rewritten in place, so the cached counts are
 		// stale; drop the cache (it is rebuilt on the next ContextStats).
 		a.tokenCounts = nil
+		a.countsEpoch++
 	}
 	a.statsMu.Unlock()
 	return capped
@@ -499,7 +491,7 @@ func (a *Agent) capToolResultsForTurn() bool {
 	if a.Context == nil {
 		return false
 	}
-	max := a.Context.SettingsSnapshot().MaxToolResultBytes
+	max := a.Context.EffectiveSettings().MaxToolResultBytes
 	if max <= 0 {
 		return false
 	}
@@ -520,17 +512,8 @@ func (a *Agent) capToolResultsForTurn() bool {
 		if m.Role != "tool" || m.Content == "" || len(m.Content) <= max {
 			continue
 		}
-		// The precise idempotency predicate the arriving-result path uses
-		// (alreadyPartial): a spill preview (an intact locator) or a plain cap
-		// (the marker terminating the body) is left alone so repeated passes
-		// stay no-ops and the prompt prefix stays stable — while a body that
-		// merely CONTAINS the marker text (a file quoting it, a log line) is
-		// still spilled, exactly like a result arriving now. The coarse
-		// HasTruncationMarker the compaction path uses would skip such a body
-		// and leave it oversized.
-		if alreadyPartial(m.Content) {
-			continue
-		}
+		// The current model may have a smaller budget than the producer.
+		// capToolResult reuses existing spill locators without re-spilling.
 		if names == nil {
 			names = make(map[string]string)
 			for j := range a.Messages {
@@ -573,12 +556,16 @@ func (a *Agent) capToolResultsForTurn() bool {
 				continue
 			}
 			a.Messages[c.idx].Content = p
+			if c.idx < a.apiBaselineMsgCount {
+				a.apiBaselineMsgCount, a.apiBaselinePromptTokens = 0, 0
+			}
 			changed = true
 		}
 		if changed {
 			// Tool bodies were rewritten in place, so the cached counts are
 			// stale; drop the cache (it is rebuilt on the next ContextStats).
 			a.tokenCounts = nil
+			a.countsEpoch++
 		}
 	}
 	a.statsMu.Unlock()
@@ -587,7 +574,11 @@ func (a *Agent) capToolResultsForTurn() bool {
 		// previews are stale and were never published, so remove the files
 		// this pass wrote instead of leaking them until session deletion.
 		// Outside statsMu — this is disk I/O.
-		removeStaleSpills(previews)
+		for i, c := range cands {
+			if !alreadyPartial(c.orig) {
+				removeStaleSpills(previews[i:i+1])
+			}
+		}
 	}
 	return changed
 }
@@ -709,8 +700,7 @@ func (a *Agent) keptRequestStillOver() bool {
 	if a.Context == nil || !a.Context.DeepDive() {
 		return false
 	}
-	limit := a.Context.ContextLimit()
-	if limit <= 0 || a.outgoingViewEstimate(a.rebuildView()) < limit {
+	if a.outgoingViewEstimate(a.rebuildView()) < a.Context.RequestLimit() {
 		return false
 	}
 	return layoutKeptRequest(a.Messages) || requestAfterHead(a.Messages)
@@ -926,20 +916,14 @@ func condensableMessage(m llm.Message) bool {
 	}
 }
 
-// requestBounds returns the first and last real-user-request index in
-// msgs, or -1, -1 when there is none.
+// requestBounds returns the head and the task protected by Deep Dive.
 func requestBounds(msgs []llm.Message) (first, last int) {
-	first, last = -1, -1
 	for i, m := range msgs {
-		if !contextmgr.IsRequest(m) {
-			continue
+		if contextmgr.IsRequest(m) {
+			return i, contextmgr.LatestRequestIndex(msgs)
 		}
-		if first < 0 {
-			first = i
-		}
-		last = i
 	}
-	return first, last
+	return -1, -1
 }
 
 // requestAfterHead reports whether a user request sits after the first one.
@@ -1091,10 +1075,7 @@ func (a *Agent) lastResortCondense(ctx context.Context, h *llm.StreamHandlers, v
 	if a.Context == nil {
 		return condenseSkipped, nil
 	}
-	limit := a.Context.ContextLimit()
-	if limit <= 0 {
-		return condenseSkipped, nil
-	}
+	limit := a.Context.RequestLimit()
 	total := a.outgoingViewEstimate(view)
 	if total < limit {
 		return condenseSkipped, nil // defensive: strictly last-resort
@@ -1108,7 +1089,7 @@ func (a *Agent) lastResortCondense(ctx context.Context, h *llm.StreamHandlers, v
 	if a.Context.CompactLastResort() != "condense" {
 		// Error mode: the actionable diagnostic replaces the raw provider
 		// refusal. No attempt is made, so no guard is needed.
-		return condenseNothingFits, fmt.Errorf("message is ~%d tokens vs a %d-token window; shorten it or start a fresh session (/new)", c, limit)
+		return condenseNothingFits, fmt.Errorf("message is ~%d tokens vs a %d-token window (%d input tokens after response reserve); shorten it or start a fresh session (/new)", c, a.Context.BudgetLimit(), limit)
 	}
 	if a.lastResortGuarded() {
 		return condenseGuarded, nil
@@ -1137,7 +1118,7 @@ func (a *Agent) preservedBounds() (msgs []llm.Message, counts []int, head, tail 
 // The outgoing view and the window are measured here; recordGuard is
 // passed to condenseChosen.
 func (a *Agent) condensePreserved(ctx context.Context, h *llm.StreamHandlers, msgs []llm.Message, idx, c int, recordGuard bool) (condenseOutcome, error) {
-	limit := a.Context.ContextLimit()
+	limit := a.Context.RequestLimit()
 	total := a.outgoingViewEstimate(a.rebuildView())
 	return a.condenseChosen(ctx, h, msgs, idx, c, total, limit, recordGuard)
 }
@@ -1322,7 +1303,7 @@ func (a *Agent) condenseChosen(ctx context.Context, h *llm.StreamHandlers, msgs 
 		if !archived {
 			suffix = " Archiving the original failed (session persistence off or sidecar write error)."
 		}
-		h.OnCondensed(fmt.Sprintf("A message was ~%d tokens vs a %d-token context window; it was condensed to continue.%s", c, limit, suffix))
+		h.OnCondensed(fmt.Sprintf("A message was ~%d tokens vs a %d-token context window (%d input tokens after response reserve); it was condensed to continue.%s", c, a.Context.BudgetLimit(), limit, suffix))
 	}
 	return condensePublished, nil
 }
@@ -1407,9 +1388,9 @@ func (a *Agent) handleOverflowError(ctx context.Context, h *llm.StreamHandlers, 
 		// Nothing to compact with; surface the original error.
 		return false, nil
 	}
-	if a.overflowRetries.Load() >= 1 {
-		// The forced compaction already ran this turn and the shrunken
-		// request was refused too: another retry cannot converge.
+	if a.overflowRetries.Load() >= 1 || a.Context.RequestLimit() <= a.wireOverheadTokens() {
+		// Another attempt cannot help after a second refusal, or when
+		// the mandatory prompt and tools already consume the budget.
 		return false, a.overflowTerminalError(err)
 	}
 	// Stage 1: cap oversized tool results — a model-free win. The estimate
@@ -1436,7 +1417,7 @@ func (a *Agent) handleOverflowError(ctx context.Context, h *llm.StreamHandlers, 
 	// The request is summarized only when the layout leaves the view
 	// at or over the window. A fitting layout keeps it.
 	var compacted bool
-	if est, limit := a.outgoingViewEstimate(a.rebuildView()), a.Context.ContextLimit(); a.Context.CompactLastResort() == "condense" && limit > 0 && est < limit {
+	if est, limit := a.outgoingViewEstimate(a.rebuildView()), a.Context.RequestLimit(); a.Context.CompactLastResort() == "condense" && est < limit {
 		outcome, condErr := a.condensePreservedTail(ctx, h)
 		if condErr != nil {
 			if ctx.Err() != nil {
@@ -1470,7 +1451,7 @@ func (a *Agent) handleOverflowError(ctx context.Context, h *llm.StreamHandlers, 
 		// Send it again. A shrink that is still over does not spend
 		// the only retry: last resort runs on that history below, and
 		// the retry is spent only when the result measures under.
-		if limit := a.Context.ContextLimit(); limit > 0 && a.outgoingViewEstimate(a.rebuildView()) < limit {
+		if a.outgoingViewEstimate(a.rebuildView()) < a.Context.RequestLimit() {
 			a.overflowRetries.Add(1)
 			return true, nil
 		}
@@ -1493,7 +1474,7 @@ func (a *Agent) handleOverflowError(ctx context.Context, h *llm.StreamHandlers, 
 	}
 	if outcome == condensePublished {
 		view = a.rebuildView()
-		if a.outgoingViewEstimate(view) < a.Context.ContextLimit() {
+		if a.outgoingViewEstimate(view) < a.Context.RequestLimit() {
 			a.overflowRetries.Add(1)
 			return true, nil
 		}
@@ -1506,7 +1487,7 @@ func (a *Agent) handleOverflowError(ctx context.Context, h *llm.StreamHandlers, 
 			}
 			return false, a.overflowTerminalError(err)
 		}
-		if changed && a.outgoingViewEstimate(a.rebuildView()) < a.Context.ContextLimit() {
+		if changed && a.outgoingViewEstimate(a.rebuildView()) < a.Context.RequestLimit() {
 			a.overflowRetries.Add(1)
 			return true, nil
 		}
@@ -1553,16 +1534,12 @@ func (a *Agent) layoutAfterMissedCondensation(ctx context.Context, h *llm.Stream
 // wrapped (never masked) so the provider's own diagnostic stays in the
 // chain.
 func (a *Agent) overflowTerminalError(cause error) error {
-	limit := 0
-	if a.Context != nil {
-		limit = a.Context.ContextLimit()
+	window := "model window"
+	if a.Context.ContextLimit() == 0 {
+		window = "provisional budget"
 	}
-	size := a.compactionTokenTotal()
-	sizeStr := "unknown"
-	if size >= 0 {
-		sizeStr = strconv.Itoa(size)
-	}
-	return fmt.Errorf("context window exceeded: the outgoing request is ~%s tokens but the model window is %d; forced compaction (cap oversized tool results, then summarize the old history) was tried without success. Try /compact to shrink the history, or /new to start a fresh session: %w", sizeStr, limit, cause)
+	return fmt.Errorf("context window exceeded: request ~%d tokens, %s %d (%d input tokens after response reserve). Automatic recovery could not fit the request. Try /compact to shrink the history, or /new to start a fresh session: %w",
+		a.outgoingViewEstimate(a.rebuildView()), window, a.Context.BudgetLimit(), a.Context.RequestLimit(), cause)
 }
 
 // historyChanged reports whether compaction replaced part of before.
@@ -1757,11 +1734,8 @@ func (a *Agent) compactToFit(ctx context.Context, pinned map[int]struct{}, count
 			if !backoffActive {
 				a.noteCompactFailure(fmt.Errorf("still over budget after %d compaction passes (%d tokens, budget %d)", i+1, total, budget))
 			}
-			limit := a.Context.ContextLimit()
-			hard := a.Context.HardLimit()
-			overWindow := limit > 0 && a.outgoingViewEstimate(a.rebuildView()) >= limit
-			overHard := hard > 0 && total >= hard
-			if emergency && (overWindow || overHard || a.Context.DeepDive()) {
+			limit := a.Context.RequestLimit()
+			if emergency && (total >= limit || a.Context.DeepDive() || a.outgoingViewEstimate(a.rebuildView()) >= limit) {
 				a.noteProgressFailure(&a.compactionGuards.emergency)
 			}
 			return
@@ -1787,7 +1761,7 @@ func (a *Agent) systemPromptPrefix() []llm.Message {
 	}
 	return []llm.Message{{
 		Role: "system",
-		Content: a.systemPromptBase(a.WorkingDir) +
+		Content: SystemPrompt(a.WorkingDir) +
 			buildSystemSuffix(a.ProjectFilePath, a.EffectiveGuidelines(), a.ensureProjectProfile(), a.Mode, a.mcpToolHint()),
 	}}
 }

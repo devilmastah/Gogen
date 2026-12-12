@@ -129,7 +129,7 @@ func (s *rewindStreamStub) GenerateResponseStream(ctx context.Context, _ []llm.M
 	return &llm.StreamResult{Content: "done"}, nil
 }
 
-func (s *rewindStreamStub) ModelContextLimit(_ context.Context) (int, error) { return 1000, nil }
+func (s *rewindStreamStub) ModelContextLimit(_ context.Context) (int, error) { return testContextLimit, nil }
 func (s *rewindStreamStub) SetThinkingLevel(string)                          {}
 func (s *rewindStreamStub) ListModels(_ context.Context) ([]llm.ModelInfo, error) {
 	return nil, nil
@@ -156,7 +156,7 @@ func drainHandshakePayloads(t *testing.T, conn *websocket.Conn) {
 func newRewindServer(t *testing.T, stub *rewindStreamStub, dir string) (*Server, *agent.Agent, *session.Store) {
 	t.Helper()
 	exec := agent.NewExecutor(dir)
-	ctxMgr := contextmgr.NewManager(stub, contextmgr.Settings{ContextLimit: 1000})
+	ctxMgr := contextmgr.NewManager(stub, contextmgr.Settings{ContextLimit: testContextLimit})
 	a := agent.NewAgent(stub, exec, ctxMgr)
 	store := session.NewStoreWithOptions(true, session.StoreOptions{})
 	a.SessionStore = store
@@ -313,7 +313,7 @@ func TestHistoryEpochBumpsOnWholesaleChange(t *testing.T) {
 	dir := t.TempDir()
 	exec := agent.NewExecutor(dir)
 	stub := newBlockingStub()
-	ctxMgr := contextmgr.NewManager(stub, contextmgr.Settings{ContextLimit: 1000})
+	ctxMgr := contextmgr.NewManager(stub, contextmgr.Settings{ContextLimit: testContextLimit})
 	a := agent.NewAgent(stub, exec, ctxMgr)
 	if a.HistoryEpoch() != 0 {
 		t.Fatalf("epoch = %d, want 0", a.HistoryEpoch())

@@ -63,17 +63,10 @@ func newLastResortTestAgent(t *testing.T) (*Agent, *contextmgr.Manager, *countin
 	return a, mgr, provider, store
 }
 
-// setLimitOverBy derives the context limit so the outgoing estimate lands
-// over tokens ABOVE the window: the request would be refused.
+// setLimitOverBy places the outgoing estimate above the input budget.
 func setLimitOverBy(t *testing.T, a *Agent, mgr *contextmgr.Manager, over int) {
 	t.Helper()
-	a.statsMu.RLock()
-	msgTok := 0
-	for _, c := range a.tokenCounts {
-		msgTok += c
-	}
-	a.statsMu.RUnlock()
-	mgr.SetContextLimit(a.wireOverheadTokens() + msgTok - over)
+	setLimitOverEstimate(t, a, mgr, over)
 }
 
 // TestLastResortFreshSessionOversizedMessage pins the core fix and the
@@ -133,8 +126,8 @@ func TestLastResortFreshSessionOversizedMessage(t *testing.T) {
 		t.Fatalf("archive entry = %+v, want the original user message", e)
 	}
 	// ...and the request now fits the window.
-	if est := a.outgoingViewEstimate(view); est >= mgr.ContextLimit() {
-		t.Fatalf("estimate after condensation = %d, want < limit %d", est, mgr.ContextLimit())
+	if est := a.outgoingViewEstimate(view); est >= mgr.RequestLimit() {
+		t.Fatalf("estimate after condensation = %d, want < limit %d", est, mgr.RequestLimit())
 	}
 
 	// Idempotency guard: the condensed message is not a candidate for a
@@ -272,8 +265,10 @@ func TestLastResortNormalMessagePathNeverEntered(t *testing.T) {
 func TestLastResortFloorOverNotEntered(t *testing.T) {
 	a, mgr, _, store := newLastResortTestAgent(t)
 	a.appendMessage(llm.Message{Role: "user", Content: "hello"})
-	a.appendMessage(llm.Message{Role: "user", Content: textOfTokens(t, 800)})
-	a.appendMessage(llm.Message{Role: "user", Content: textOfTokens(t, 800)})
+	// Each body must fit the summary input budget on its own, but not
+	// save enough to fit with the assumed replacement allowance.
+	a.appendMessage(llm.Message{Role: "user", Content: textOfTokens(t, 1600)})
+	a.appendMessage(llm.Message{Role: "user", Content: textOfTokens(t, 1600)})
 	_ = a.ContextStats(context.Background())
 	// Pin the two large messages: forced compaction has no middle (the tail
 	// covers everything after the head), so it is a strict-shrink abort —
@@ -282,6 +277,9 @@ func TestLastResortFloorOverNotEntered(t *testing.T) {
 	a.PinManager = pm
 	pm.ReplacePins(map[int]struct{}{1: {}, 2: {}})
 	setLimitOverBy(t, a, mgr, 50)
+	if _, truncated := mgr.CondensedReplacementTokens(a.Messages[1]); truncated {
+		t.Fatal("setup: the message would be truncated instead of summarized")
+	}
 
 	var notes []string
 	view, err := a.prepareMessages(context.Background(), &llm.StreamHandlers{
@@ -299,8 +297,8 @@ func TestLastResortFloorOverNotEntered(t *testing.T) {
 	if len(store.entries()) != 0 {
 		t.Fatalf("archive entries = %d, want 0", len(store.entries()))
 	}
-	if est := a.outgoingViewEstimate(view); est < mgr.ContextLimit() {
-		t.Fatalf("estimate %d under limit %d: the test did not set up a still-over request", est, mgr.ContextLimit())
+	if est := a.outgoingViewEstimate(view); est < mgr.RequestLimit() {
+		t.Fatalf("estimate %d under limit %d: the test did not set up a still-over request", est, mgr.RequestLimit())
 	}
 }
 

@@ -61,6 +61,7 @@ const FIELDS = [
   { tab: "embeddings", kind: "runtime", field: "codeIndexModel", label: "Embedding model", models: true, options: [["", "Choose a model"]], note: "Choose a model uses that provider's own model. An empty model is an error when the provider has none. The chat model is not sent on its own." },
   { tab: "embeddings", kind: "runtime", field: "codeIndexChunkLines", label: "Chunk lines", control: "number", min: 10, max: 200, step: 1 },
   { tab: "embeddings", kind: "runtime", field: "codeIndexChunkOverlap", label: "Chunk overlap", control: "number", min: 0, step: 1 },
+  { tab: "embeddings", kind: "runtime", field: "codeIndexEmbedTokens", label: "Embedding request tokens", control: "number", min: 256, max: 1048576, step: 256, note: "Most tokens in one embeddings request. Counted as one token per byte, so set it below the embedding model's context size. Default 30720. A chunk above this is split, and a batch is sent before it would pass this." },
   { tab: "embeddings", kind: "runtime", field: "codeIndexWatch", label: "Watch for changes", options: ON_OFF, note: "On unless set to off. Once an index exists, a changed file is refreshed after a second of quiet. This does not build the first index. Nothing runs while the code index is off or the embedding provider is not set." },
   { tab: "embeddings", kind: "separator" },
   { tab: "embeddings", kind: "runtime", field: "codeIndexRerank", label: "Rerank results", options: ON_OFF, note: "Off by default. When on, a search sends the closest 24 chunks to the rerank provider below and uses that order. A failure keeps the cosine order." },
@@ -68,24 +69,26 @@ const FIELDS = [
   { tab: "embeddings", kind: "runtime", field: "codeIndexRerankModel", label: "Rerank model", models: true, modelSource: "codeIndexRerankProvider", embedFallback: true, options: [["", "Choose a model"]], note: "With a named provider, Choose a model uses that provider's own model. With Embedding provider, pick a model: the embedding model is not sent." },
   { tab: "embeddings", kind: "button", id: "code-index-reindex", label: "Reindex" },
   { tab: "tools", kind: "feature", key: "skills", label: "Skills (skill tool)", options: ON_OFF, note: "Exposes the skill tool: list/read over .gogen/skills and ~/.config/gogen/skills. Applies live." },
-  { tab: "tools", kind: "feature", key: "terminal", label: "Persistent terminal tools", options: ON_OFF, note: "Exposes the agent-facing terminal tool and bash_persistent (a per-session shell whose cwd/env persist across calls)." },
+  { tab: "tools", kind: "feature", key: "terminal", label: "Persistent terminal tools", options: ON_OFF, note: "Lets the agent keep a terminal open across calls. Windows defaults to COMSPEC (usually cmd.exe); the agent can choose PowerShell. Unix also supports bash_persistent." },
   { tab: "tools", kind: "runtime", field: "statusDisplay", label: "Status display (LAN status screen)", options: [["off", "Off"], ["auto", "Auto (probe at startup)"], ["on", "On"], ["browser", "Browser (web UI fallback)"]], note: "Pushes live turn status to an ESP32 status screen. Auto probes and enables reporting when the screen answers. Browser uses this web UI to post the rows when the server cannot reach the display." },
   { tab: "tools", kind: "runtime", field: "statusDisplayHost", label: "Status display host", when: "status", note: "mDNS name, IP, or base URL. Empty falls back to the firmware default." },
   { tab: "tools", kind: "runtime", field: "statusDisplayToken", label: "Status display token", control: "password", secret: "statusDisplayTokenSet", placeholder: "Token", when: "status", note: "Only needed when the display has a shared secret set." },
   { tab: "tools", kind: "runtime", field: "statusDisplaySource", label: "Status display row name", when: "status", note: "Empty = gogen-<project folder>. Set it when two instances share a project folder." },
 
-  { tab: "context", kind: "runtime", field: "contextLimit", prop: "contextLimitConfig", label: "Context limit (0 = auto)", control: "number", min: 0, step: 1000 },
-  { tab: "context", kind: "runtime", field: "compactThreshold", label: "Compact threshold (0–1, 0 = off)", control: "number", min: 0, max: 1, step: 0.05 },
-  { tab: "context", kind: "runtime", field: "compactKeepRecentMessages", label: "Keep recent messages on compact (0 = only first user message)", control: "number", min: 0, step: 1 },
-  { tab: "context", kind: "runtime", field: "compactReserveTokens", label: "Compact reserve tokens", control: "number", min: 0, step: 100 },
+  { tab: "context", kind: "runtime", field: "contextManagement", label: "Context management", options: [["auto", "Auto"], ["custom", "Custom"], ["manual", "Manual"]] },
+  { tab: "context", kind: "runtime", field: "contextOverrides", label: "Context overrides", control: "overrides" },
+  { tab: "context", kind: "runtime", field: "contextLimit", prop: "contextLimitConfig", label: "Context limit (0 = detect)", control: "number", min: 0, step: 1 },
+  { tab: "context", kind: "runtime", field: "compactThreshold", pin: "compact_threshold", label: "Compact threshold (0–1, 0 = off)", control: "number", min: 0, max: 1, step: 0.05 },
+  { tab: "context", kind: "runtime", field: "compactKeepRecentMessages", pin: "compact_keep_recent_messages", label: "Keep recent messages on compact (0 = only first user message)", control: "number", min: 0, step: 1 },
+  { tab: "context", kind: "runtime", field: "maxToolResultBytes", pin: "max_tool_result_bytes", label: "Max tool result bytes (0 = no cap)", control: "number", min: 0, step: 1 },
+  { tab: "context", kind: "runtime", field: "compactReserveTokens", pin: "compact_reserve_tokens", label: "Compact reserve tokens", control: "number", min: 0, step: 1 },
+  { tab: "context", kind: "runtime", field: "smartCompact", pin: "smart_compact", label: "Smart compact (inside a tool loop)", options: [["off", "Off"], ["on", "On"]] },
   { tab: "context", kind: "runtime", field: "compactLastResort", label: "Last-resort condensation (message too large for the window)", options: [["condense", "Condense (archive the original)"], ["error", "Error (diagnostic, no condensation)"]] },
-  { tab: "context", kind: "runtime", field: "smartCompact", label: "Smart compact (inside a tool loop)", options: [["off", "Off"], ["on", "On"]], note: "Default off. When on, a tool loop that crosses the compact threshold is compacted before the next tool runs, and a thinking stream stops with room left to summarize. A tool call that already finished is run after the summary." },
-  { tab: "context", kind: "runtime", field: "contextMode", label: "Context mode", options: [["default", "Default"], ["deep_dive", "Deep dive (long-running tasks)"]], note: "Default keeps the usual prompt and compaction. Deep dive tells the model that history is compacted automatically and to keep notes as todo items, and compaction keeps your latest request verbatim between a summary of what came before it and a summary of the work since. With compact threshold 0 the prompt keeps the default advice." },
+  { tab: "context", kind: "runtime", field: "contextMode", label: "Summary style", options: [["default", "Default"], ["deep_dive", "Deep dive (long-running tasks)"]], note: "Deep dive keeps your task word for word when you reply “yes, continue”." },
   { tab: "context", kind: "runtime", field: "preserveReasoning", label: "Preserve reasoning", options: [["auto", "Auto"], ["on", "On"], ["off", "Off"]] },
-  { tab: "context", kind: "runtime", field: "maxToolResultBytes", label: "Max tool result bytes (0 = no cap)", control: "number", min: 0, step: 1024 },
   { tab: "context", kind: "runtime", field: "outputSpill", label: "Spill oversized tool output", options: [["on", "On (save to disk, head/tail preview)"], ["off", "Off"]] },
 
-  { tab: "security", kind: "runtime", field: "commandSafety", label: "Command safety", options: [["blocklist", "Blocklist"], ["allowlist", "Allowlist"], ["off", "Off"]] },
+  { tab: "security", kind: "runtime", field: "commandSafety", label: "Command safety", options: [["blocklist", "Blocklist"], ["allowlist", "Allowlist"], ["off", "Off"]], note: "Checks command text, including common destructive CMD and PowerShell commands on Windows. This is not a sandbox. Off disables these checks." },
   { tab: "security", kind: "runtime", field: "commandAllowlist", label: "Command allowlist (comma-separated)" },
   { tab: "security", kind: "runtime", field: "deleteApproval", label: "Delete approval", options: [["required", "Required"], ["off", "Off"]] },
   { tab: "security", kind: "runtime", field: "commandApproval", label: "Blocked-command approval", options: [["required", "Required — ask, refuse if unattended"], ["off", "Off — block without asking"]], note: "What a command matching the safety blocklist does. Off keeps the block but never prompts." },
@@ -124,7 +127,7 @@ function openSettings(host) {
     if (!panel || !event) {
       return;
     }
-    if (event.type === "config" || event.type === "models" || event.type === "providerTest" || event.type === "mcpTest" || event.type === "notice" || event.type === "codeIndex") {
+    if (event.type === "config" || event.type === "context" || event.type === "chat" || event.type === "models" || event.type === "providerTest" || event.type === "mcpTest" || event.type === "notice" || event.type === "codeIndex") {
       panel.webview.postMessage(event);
     }
   };
@@ -146,6 +149,7 @@ function onMessage(host, msg, send) {
     if (config) {
       send(config);
     }
+    if (host.lastContext) send(host.contextView(host.lastContext));
     if (host.catalog.length) {
       send(host.modelsView());
     }
@@ -272,6 +276,7 @@ function settingsHtml(webview) {
   .sep { border-top: 1px solid var(--vscode-panel-border); margin: 4px 0 16px; }
   label { display: block; margin-bottom: 4px; font-size: 13px; }
   input, select, textarea { width: 100%; box-sizing: border-box; font: inherit; color: inherit; background: var(--vscode-input-background); border: 1px solid var(--vscode-input-border); padding: 6px 8px; }
+  input[type=checkbox] { width: auto; vertical-align: middle; margin: 0 6px 0 0; }
   textarea { resize: vertical; }
   .note { margin: 4px 0 0; font-size: 12px; color: var(--vscode-descriptionForeground); }
   .actions { display: flex; gap: 8px; margin-top: 6px; }
@@ -300,8 +305,10 @@ const vscodeApi = acquireVsCodeApi();
 const SCHEMA = ${data};
 const DEFAULT_EFFORTS = ["low", "medium", "high"];
 let cfg = {};
+let contextData = {};
 let models = [];
 const controls = new Map();
+const budgets = [];
 
 function visible(field) {
   if (field.when === "board") return cfg.board === "on";
@@ -363,6 +370,12 @@ function build() {
     }
     const row = document.createElement("div");
     row.className = "row";
+    if (field.control === "overrides") {
+      row.id = "context-overrides";
+      row.classList.add("note");
+      panel.appendChild(row);
+      continue;
+    }
     if (field.kind === "button") {
       const b = document.createElement("button");
       b.type = "button";
@@ -444,7 +457,23 @@ function build() {
         reset.addEventListener("click", () => sendRuntime(field.field, field.prop, ""));
         row.appendChild(reset);
       }
-      controls.set(field.field || field.key, { field, row, el });
+      const entry = { field, row, el };
+      if (field.pin) {
+        const pin = document.createElement("input");
+        pin.type = "checkbox";
+        pin.id = "pin-" + field.pin;
+        pin.setAttribute("aria-label", "Pin " + field.label);
+        pin.addEventListener("change", () => {
+          refreshContextControls();
+          const value = budgets.filter((e) => e.pin?.checked).map((e) => e.field.pin).join(",");
+          sendRuntime("contextOverrides", null, value);
+        });
+        label.prepend(pin);
+        entry.pin = pin;
+      }
+      if (field.pin || field.field === "contextLimit") budgets.push(entry);
+      if (field.tab === "context") el.setAttribute("aria-label", field.label);
+      controls.set(field.field || field.key, entry);
     }
     if (field.note) {
       const note = document.createElement("p");
@@ -456,10 +485,56 @@ function build() {
   }
   buildProviders(document.getElementById("tab-providers"));
   buildMcp(document.getElementById("tab-mcp"));
+  refreshContextControls("");
   showTab("agent");
 }
 
+function refreshContextControls(csv) {
+  const mode = selectedValue("contextManagement");
+  const keys = csv === undefined ? null : new Set(csv.split(",").map((key) => key.trim()));
+  for (const { field, row, el, pin } of budgets) {
+    if (pin) {
+      if (keys) pin.checked = keys.has(field.pin);
+      pin.hidden = mode !== "custom";
+    }
+    row.hidden = mode === "auto";
+    el.disabled = mode === "auto" || !!(pin && mode === "custom" && !pin.checked);
+    el.hidden = el.disabled;
+  }
+  refreshContextAdvice();
+}
+
+function refreshContextAdvice() {
+  const mode = selectedValue("contextManagement");
+  const parts = [mode === "auto"
+    ? "Detect the model window and adapt all budgets. Saved limits and pins are ignored."
+    : mode === "custom"
+      ? "A positive limit pins the window. Check budgets to pin their saved values; the rest adapt."
+      : "Use all saved budgets, including zeros. Only a zero limit detects the window."];
+  const limit = mode === "auto" ? 0 : Number(selectedValue("contextLimit"));
+  const reported = contextData.reportedLimit;
+  if (reported && limit && reported !== limit) {
+    parts.push("Pinned: " + limit.toLocaleString() + " tokens. Server reports " + reported.toLocaleString() + ".");
+  }
+  if (contextData.contextHint) parts.push(contextData.contextHint);
+  else {
+    const reserve = controls.get("compactReserveTokens").el;
+    const windowSize = limit || reported || contextData.contextLimit || contextData.provisionalLimit;
+    if (!reserve.disabled && windowSize && Number(reserve.value) >= windowSize) {
+      parts.push("Reduce the reserve to leave room for input.");
+    }
+    const threshold = controls.get("compactThreshold").el;
+    if (!threshold.disabled && threshold.value === "0") parts.push("Automatic compaction is off; long chats may fill the window.");
+  }
+  const note = document.getElementById("context-overrides");
+  const text = parts.join(" ");
+  if (note.textContent !== text) note.textContent = text;
+}
+
 function onChange(field, el) {
+  if (el.disabled) return;
+  if (field.field === "contextManagement") refreshContextControls();
+  if (field.pin || field.field === "contextLimit") refreshContextAdvice();
   if (field.kind === "feature") {
     if (field.control === "number") {
       let n = parseInt(el.value, 10);
@@ -607,7 +682,7 @@ function applyConfig() {
       continue;
     }
     const el = entry.el;
-    if (!el || document.activeElement === el || el.type === "password") {
+    if (!el || (document.activeElement === el && entry.field.field !== "contextManagement") || el.type === "password") {
       if (el && el.type === "password" && entry.field.secret) {
         el.placeholder = cfg[entry.field.secret] ? "Saved (blank keeps stored)" : (entry.field.placeholder || "");
       }
@@ -622,10 +697,13 @@ function applyConfig() {
       paintModel(entry.field, el, typeof cfg[prop] === "string" ? cfg[prop] : "");
       continue;
     }
-    const value = cfg[prop];
+    let value = cfg[prop];
+    if (prop === "contextManagement") value = value || "manual";
+    if (entry.pin || prop === "contextLimitConfig") value ??= el.type === "number" ? 0 : "off";
     if (value === undefined || value === null) continue;
     if (String(el.value) !== String(value)) el.value = String(value);
   }
+  refreshContextControls(cfg.contextOverrides || "");
   renderProviders();
   renderMcp();
   const reindex = document.getElementById("code-index-reindex");
@@ -857,6 +935,11 @@ function testSummary(result, noun) {
 
 window.addEventListener("message", (event) => {
   const msg = event.data || {};
+  if (msg.type === "context" || msg.type === "chat") {
+    contextData = msg.type === "chat" ? {} : msg;
+    refreshContextAdvice();
+    return;
+  }
   if (msg.type === "config") {
     cfg = msg;
     applyConfig();

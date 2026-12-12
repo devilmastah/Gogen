@@ -157,7 +157,8 @@ func TestOverflowUnderWindowCondensesTheHead(t *testing.T) {
 	a.appendMessage(llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "call_1", Name: "read_file"}}})
 	a.appendMessage(llm.Message{Role: "tool", ToolCallID: "call_1", Content: toolBody})
 	_ = a.ContextStats(context.Background())
-	if est := a.outgoingViewEstimate(a.rebuildView()); est >= ctxMgr.ContextLimit() {
+	setLimitOverEstimate(t, a, ctxMgr, -1000)
+	if est := a.outgoingViewEstimate(a.rebuildView()); est >= ctxMgr.RequestLimit() {
 		t.Fatalf("test setup: estimate %d is over the window", est)
 	}
 

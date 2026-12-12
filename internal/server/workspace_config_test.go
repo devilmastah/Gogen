@@ -21,7 +21,7 @@ func newWorkspaceConfigTestAgent(t *testing.T) (*agent.Agent, string) {
 	t.Helper()
 	dir := t.TempDir()
 	exec := agent.NewExecutor(dir)
-	ctxMgr := contextmgr.NewManager(&blockingStub{}, contextmgr.Settings{ContextLimit: 1000})
+	ctxMgr := contextmgr.NewManager(&blockingStub{}, contextmgr.Settings{ContextLimit: testContextLimit})
 	a := agent.NewAgent(&blockingStub{}, exec, ctxMgr)
 	a.SessionStore = session.NewStoreWithOptions(true, session.StoreOptions{})
 	return a, dir

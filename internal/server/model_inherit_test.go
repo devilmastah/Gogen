@@ -44,7 +44,7 @@ func newModelServer(t *testing.T) (*Server, *llmtest.MockProvider, *[]llm.LLMPro
 		{ID: "m0", ContextLimit: 128000, Current: true},
 		{ID: "m1", ContextLimit: 128000},
 	}
-	ctxMgr := contextmgr.NewManager(prov, contextmgr.Settings{ContextLimit: 1000})
+	ctxMgr := contextmgr.NewManager(prov, contextmgr.Settings{ContextLimit: testContextLimit})
 	a := agent.NewAgent(prov, exec, ctxMgr)
 	store := session.NewStoreWithOptions(true, session.StoreOptions{})
 	a.SessionStore = store

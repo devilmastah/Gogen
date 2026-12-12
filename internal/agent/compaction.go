@@ -12,9 +12,7 @@ import (
 	"gogen/internal/llm"
 )
 
-// SetDeepDive sets context_mode for this session: on is deep_dive, off is
-// default. The compaction layout and the system prompt's context advice
-// follow it from the next model call.
+// SetDeepDive selects the layout for this session's next compaction.
 func (a *Agent) SetDeepDive(on bool) {
 	if a == nil || a.Context == nil {
 		return
@@ -61,11 +59,8 @@ func (a *Agent) snapshotBaselineState() baselineState {
 
 // shouldCompactUsingCounts reports whether auto-compaction should trigger,
 // summing the cached per-message token counts when they are complete to avoid
-// re-tokenizing the whole conversation on every turn. Falls back to
-// Manager.ShouldCompactWithOverhead (a full EstimateTokens pass) when the
-// cache is empty or incomplete (e.g. after a cap pass — capToolResultsForTurn
-// or capToolResultsForCompact — drops it; compaction and session restore
-// publish fresh counts).
+// re-tokenizing the whole conversation on every turn. A cold or incomplete
+// cache (for example, after capping a tool result) needs a fresh estimate.
 //
 // Wire overhead accounting: the per-message counts cover the canonical
 // messages only — the system prompt and tool definitions (10-30k tokens)
@@ -75,25 +70,44 @@ func (a *Agent) snapshotBaselineState() baselineState {
 // (post-compaction, post-restore, first turn), the wire overhead is added so
 // the trigger fires on time instead of tens of thousands of tokens late.
 func (a *Agent) shouldCompactUsingCounts() bool {
-	if a.Context == nil {
+	if a.Context == nil || !a.Context.AutoCompactEnabled() {
 		return false
 	}
 	snap := a.snapshotBaselineState()
-	msgs := snap.msgs
+	if len(snap.msgs) <= a.Context.CompactKeepRecentMessages()+1 {
+		return false
+	}
 	if !snap.complete {
-		overhead := 0
-		if !snap.baselineFresh {
-			overhead = a.wireOverheadTokens()
-		}
-		return a.Context.ShouldCompactWithOverhead(msgs, overhead)
-	}
-	if !a.Context.AutoCompactEnabled() {
-		return false
-	}
-	if len(msgs) <= a.Context.CompactKeepRecentMessages()+1 {
-		return false
+		// A fresh provider count includes the wire prefix; a fresh local
+		// estimate never does. Compare them, don't strip the prefix from both.
+		local := a.Context.EstimateTokens(snap.msgs) + a.wireOverheadTokens()
+		return max(local, snap.providerTotal(a.Context)) >= a.Context.CompactBudget()
 	}
 	return a.compactionTokenTotal() >= a.Context.CompactBudget()
+}
+
+// providerTotal counts the last request plus only the messages appended
+// since it. The provider already counted the system prompt and tool schemas.
+func (snap baselineState) providerTotal(m *contextmgr.Manager) int {
+	if !snap.baselineFresh {
+		return 0
+	}
+	if !snap.complete {
+		return snap.baselineTokens + m.EstimateTokens(snap.msgs[snap.baselineMsgCount:])
+	}
+	total := snap.baselineTokens
+	for _, c := range snap.counts[snap.baselineMsgCount:] {
+		total += c
+	}
+	return total
+}
+
+func (snap baselineState) cachedLocalTotal(overhead int) int {
+	total := overhead
+	for _, c := range snap.counts {
+		total += c
+	}
+	return total
 }
 
 // compactionTokenTotal returns the estimated total token count of the
@@ -108,28 +122,10 @@ func (a *Agent) compactionTokenTotal() int {
 	if !snap.complete {
 		return -1
 	}
-	total := 0
-	for _, c := range snap.counts {
-		total += c
-	}
-	// Use the provider's exact prompt_tokens for messages in the last request
-	// (cl100k misjudges other tokenizers); estimate only the suffix appended
-	// since. The provider count already includes the system prompt and tool
-	// definitions, so the wire overhead is NOT added again (double-count
-	// trap). Cleared by clearTurnUsage after a compaction.
 	if snap.baselineFresh {
-		local := 0
-		for _, c := range snap.counts[snap.baselineMsgCount:] {
-			local += c
-		}
-		total = snap.baselineTokens + local
-	} else {
-		// Baseline absent (post-compaction, post-restore, first turn): the
-		// local counts cover the canonical messages only, so add the wire
-		// overhead (system prompt + tool definitions) they omit.
-		total += a.wireOverheadTokens()
+		return snap.providerTotal(a.Context)
 	}
-	return total
+	return snap.cachedLocalTotal(a.wireOverheadTokens())
 }
 
 // overheadKey identifies a wire-overhead computation: the hash of the system
@@ -243,8 +239,7 @@ func (a *Agent) keptRequestUnderWindow() bool {
 	if a == nil || a.Context == nil || !a.requestKeptByCondensation() {
 		return false
 	}
-	limit := a.Context.ContextLimit()
-	return limit > 0 && a.outgoingViewEstimate(a.rebuildView()) < limit
+	return a.outgoingViewEstimate(a.rebuildView()) < a.Context.RequestLimit()
 }
 
 // noteProgressFailure records a failed compaction-tier attempt at the
@@ -294,6 +289,7 @@ func (a *Agent) noteCompactFailure(err error) {
 // stays remembered when this publish still contains it. The mark is
 // cleared when the publish replaces that request.
 func (a *Agent) noteCompactSuccess() {
+	deepDive := a.Context.DeepDive()
 	a.statsMu.Lock()
 	a.compactBackoffUntil = time.Time{}
 	a.compactBackoffDelay = 0
@@ -310,7 +306,7 @@ func (a *Agent) noteCompactSuccess() {
 	if n := len(a.Messages); a.compactionGuards.lastResort > n {
 		a.compactionGuards.lastResort = 0
 	}
-	if kept := a.compactionGuards.condensationKeptRequest; kept != "" && kept != contextmgr.LatestRequestContent(a.Messages) {
+	if kept := a.compactionGuards.condensationKeptRequest; kept != "" && kept != contextmgr.LatestRequestContent(a.Messages, deepDive) {
 		a.compactionGuards.condensationKeptRequest = ""
 	}
 	a.statsMu.Unlock()
@@ -325,22 +321,24 @@ func (a *Agent) noteCompactSuccess() {
 // limit. A new user request re-arms it. A tool result does not. A failed
 // single summary is left as it is.
 func (a *Agent) noteCondensationPublished() {
+	deepDive := a.Context.DeepDive()
 	a.statsMu.Lock()
 	a.compactionGuards.lastResort = 0
 	a.compactionGuards.emergency = 0
 	a.compactBackoffUntil = time.Time{}
 	a.compactBackoffDelay = 0
-	a.compactionGuards.condensationKeptRequest = contextmgr.LatestRequestContent(a.Messages)
+	a.compactionGuards.condensationKeptRequest = contextmgr.LatestRequestContent(a.Messages, deepDive)
 	a.statsMu.Unlock()
 }
 
 // requestKeptByCondensation reports whether the latest real user request
 // is the one a condensation kept verbatim.
 func (a *Agent) requestKeptByCondensation() bool {
+	deepDive := a.Context.DeepDive()
 	a.statsMu.RLock()
 	defer a.statsMu.RUnlock()
 	kept := a.compactionGuards.condensationKeptRequest
-	return kept != "" && kept == contextmgr.LatestRequestContent(a.Messages)
+	return kept != "" && kept == contextmgr.LatestRequestContent(a.Messages, deepDive)
 }
 
 // resetCompactionState clears the conversation-scoped compaction bookkeeping:
@@ -377,6 +375,8 @@ func (a *Agent) CompactHistory(ctx context.Context) error {
 	if a.Context == nil {
 		return fmt.Errorf("context management is not configured")
 	}
+	// /compact can be the first request after a restore or endpoint change.
+	a.Context.EnsureContextLimit(ctx)
 	if len(a.Messages) <= a.Context.CompactKeepRecentMessages()+1 {
 		return fmt.Errorf("not enough history to compact (%d messages)", len(a.Messages))
 	}

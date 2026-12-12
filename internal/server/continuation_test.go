@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -19,6 +20,11 @@ import (
 	"gogen/internal/llm"
 	"gogen/internal/session"
 )
+
+// testContextLimit is large enough for the real system prompt under
+// RequestLimit preflight. A 1000-token pin made every turn fail locally
+// before the stub provider was entered (waitBlocked hung forever).
+const testContextLimit = 128000
 
 // blockingStub blocks inside every GenerateResponseStream call until that
 // call is released (or the context is cancelled), so turns can be left
@@ -59,14 +65,19 @@ func (s *blockingStub) releaseN(n int) {
 
 // waitBlocked waits until at least n GenerateResponseStream calls have
 // entered their blocking section (each call holds the session turn lock for
-// the whole time it is blocked).
+// the whole time it is blocked). Times out instead of hanging the suite when
+// a turn fails before the provider is entered (e.g. context preflight).
 func (s *blockingStub) waitBlocked(n int) {
+	deadline := time.Now().Add(15 * time.Second)
 	for {
 		s.mu.Lock()
 		e := s.entered
 		s.mu.Unlock()
 		if e >= n {
 			return
+		}
+		if time.Now().After(deadline) {
+			panic(fmt.Sprintf("blockingStub.waitBlocked(%d): timed out with entered=%d (stream never started)", n, e))
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -104,8 +115,10 @@ func (s *blockingStub) GenerateResponseStream(ctx context.Context, _ []llm.Messa
 	return &llm.StreamResult{Content: "done", Model: s.model}, nil
 }
 
-func (s *blockingStub) ModelContextLimit(_ context.Context) (int, error) { return 1000, nil }
-func (s *blockingStub) SetThinkingLevel(string)                          {}
+func (s *blockingStub) ModelContextLimit(_ context.Context) (int, error) {
+	return testContextLimit, nil
+}
+func (s *blockingStub) SetThinkingLevel(string) {}
 func (s *blockingStub) ListModels(_ context.Context) ([]llm.ModelInfo, error) {
 	return nil, nil
 }
@@ -117,7 +130,7 @@ func (s *blockingStub) ModelName() string     { return "blocking-model" }
 func newContinuationServer(t *testing.T, stub *blockingStub, dir string) (*Server, *agent.Agent, *session.Store) {
 	t.Helper()
 	exec := agent.NewExecutor(dir)
-	ctxMgr := contextmgr.NewManager(stub, contextmgr.Settings{ContextLimit: 1000})
+	ctxMgr := contextmgr.NewManager(stub, contextmgr.Settings{ContextLimit: testContextLimit})
 	a := agent.NewAgent(stub, exec, ctxMgr)
 	store := session.NewStoreWithOptions(true, session.StoreOptions{})
 	a.SessionStore = store

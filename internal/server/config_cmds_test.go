@@ -104,7 +104,7 @@ func TestSetModelIsPerSession(t *testing.T) {
 		{ID: "mock-model", ContextLimit: 128000, Current: true},
 		{ID: "m2", ContextLimit: 128000},
 	}
-	ctxMgr := contextmgr.NewManager(prov, contextmgr.Settings{ContextLimit: 1000})
+	ctxMgr := contextmgr.NewManager(prov, contextmgr.Settings{ContextLimit: testContextLimit})
 	a := agent.NewAgent(prov, exec, ctxMgr)
 	store := session.NewStoreWithOptions(true, session.StoreOptions{})
 	a.SessionStore = store

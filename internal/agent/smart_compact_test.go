@@ -71,6 +71,27 @@ func TestSmartCompactOnUnderBudgetDoesNotCompact(t *testing.T) {
 	}
 }
 
+func TestSmartCompactReplyCrossesBudget(t *testing.T) {
+	for _, cut := range []bool{false, true} {
+		a, mgr, provider := newEmergencyTestAgent(t, false)
+		seedToolLoopOverBudget(t, a)
+		enableSmartCompact(a)
+		a.recordTurnUsage(&llm.Usage{PromptTokens: mgr.CompactBudget() - 1})
+		if a.shouldCompactUsingCounts() {
+			t.Fatal("fixture already over budget before the reply")
+		}
+		res := &llm.StreamResult{BudgetStop: cut, Reasoning: "generated after the last prompt"}
+		want := smartCompactContinue
+		if !cut {
+			res.ToolCalls = []llm.ToolCall{{ID: "call_2", Name: "read_file", ArgsStr: `{"path":"b.go"}`}}
+			want = smartCompactExecute
+		}
+		if got := a.smartCompactBeforeTools(t.Context(), nil, res); got != want || provider.calls == 0 {
+			t.Fatalf("cut=%v: action=%v want %v, summaries=%d", cut, got, want, provider.calls)
+		}
+	}
+}
+
 func TestSmartCompactBeforeToolsRunsCallAfterSummary(t *testing.T) {
 	a, _, provider := newEmergencyTestAgent(t, false)
 	seedToolLoopOverBudget(t, a)

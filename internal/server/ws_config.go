@@ -91,8 +91,8 @@ func (s *Server) pushConfigForAgent(a *agent.Agent) {
 	if a == nil {
 		return
 	}
-	if rt, ok := s.registry.get(a.SessionID); ok {
-		msg := agentConfigMsgBasic(a)
+	if rt, ok := s.registry.get(a.SessionID); ok && rt.clientCount() > 0 {
+		msg := agentConfigMsg(context.Background(), rt)
 		s.decorateConfig(&msg)
 		rt.broadcast(msg)
 	}
@@ -182,20 +182,18 @@ func echoConfigReply(rt *sessionRuntime, ws *wsConn, ctx context.Context, a *age
 	go func() {
 		if cfg != nil {
 			accum := a.SnapshotUsageAccum()
-			applyContextStats(cfg, a.ContextStats(ctx), &accum)
+			stats := a.ContextStats(ctx)
+			applyContextStats(cfg, stats, &accum)
+			if stampReply && reply != nil {
+				reply.Model = cfg.Model
+				applyContextStats(reply, stats, &accum)
+			}
 			_ = ws.writeJSON(*cfg)
 			if rt != nil {
 				rt.broadcastExcept(ws, *cfg)
 			}
 		}
 		if reply != nil {
-			if stampReply && cfg != nil {
-				reply.Model = cfg.Model
-				reply.ContextLimit = cfg.ContextLimit
-				reply.UsedTokens = cfg.UsedTokens
-				reply.UsedSource = cfg.UsedSource
-				reply.UsedPercent = cfg.UsedPercent
-			}
 			_ = ws.writeJSON(*reply)
 		}
 	}()
@@ -532,9 +530,9 @@ func (s *Server) applyBoardManagerToAll() {
 // of every live session (the settings modal syncs across tabs from these).
 func (s *Server) broadcastConfigAll() {
 	for _, rt := range s.registry.runtimes() {
-		msg := agentConfigMsgBasic(rt.agent)
-		s.decorateConfig(&msg)
-		rt.broadcast(msg)
+		// Already off the read loop. Include the updated usage snapshot so
+		// a budget edit takes effect on the meter before the next turn.
+		s.pushConfigForAgent(rt.agent)
 	}
 }
 

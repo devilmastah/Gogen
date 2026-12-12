@@ -19,7 +19,7 @@ func TestWorkspaceDefaultModelAccessors(t *testing.T) {
 	dir := t.TempDir()
 	stub := &blockingStub{}
 	exec := agent.NewExecutor(dir)
-	ctxMgr := contextmgr.NewManager(stub, contextmgr.Settings{ContextLimit: 1000})
+	ctxMgr := contextmgr.NewManager(stub, contextmgr.Settings{ContextLimit: testContextLimit})
 	a := agent.NewAgent(stub, exec, ctxMgr)
 	a.SessionStore = session.NewStoreWithOptions(true, session.StoreOptions{})
 	s := newTestServer(t, a, &config.Config{})
@@ -50,7 +50,7 @@ func TestProviderFactorySeedsResolvedDefaultModel(t *testing.T) {
 	dir := t.TempDir()
 	prov := llm.NewOpenAIProviderWithResolver("test-key", "", "http://127.0.0.1:9/v1", dir, modelinfo.NewResolver(""))
 	exec := agent.NewExecutor(dir)
-	ctxMgr := contextmgr.NewManager(prov, contextmgr.Settings{ContextLimit: 1000})
+	ctxMgr := contextmgr.NewManager(prov, contextmgr.Settings{ContextLimit: testContextLimit})
 	a := agent.NewAgent(prov, exec, ctxMgr)
 	a.SessionStore = session.NewStoreWithOptions(true, session.StoreOptions{})
 	s := newTestServer(t, a, &config.Config{OpenAIModel: "cfg-model"})

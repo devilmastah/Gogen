@@ -20,7 +20,7 @@ func newLifecycleServer(t *testing.T) (*Server, *agent.Agent, *session.Store) {
 	dir := t.TempDir()
 	prov := llmtest.NewMockProvider()
 	exec := agent.NewExecutor(dir)
-	ctxMgr := contextmgr.NewManager(prov, contextmgr.Settings{ContextLimit: 1000})
+	ctxMgr := contextmgr.NewManager(prov, contextmgr.Settings{ContextLimit: testContextLimit})
 	a := agent.NewAgent(prov, exec, ctxMgr)
 	store := session.NewStoreWithOptions(true, session.StoreOptions{})
 	a.SessionStore = store
@@ -403,7 +403,7 @@ func TestTypedNewOverWS(t *testing.T) {
 	dir := t.TempDir()
 	prov := llmtest.NewMockProvider()
 	exec := agent.NewExecutor(dir)
-	ctxMgr := contextmgr.NewManager(prov, contextmgr.Settings{ContextLimit: 1000})
+	ctxMgr := contextmgr.NewManager(prov, contextmgr.Settings{ContextLimit: testContextLimit})
 	a := agent.NewAgent(prov, exec, ctxMgr)
 	store := session.NewStoreWithOptions(true, session.StoreOptions{})
 	a.SessionStore = store
@@ -569,7 +569,7 @@ func TestDeleteFailureKeepsRuntimeRegistered(t *testing.T) {
 	dir := t.TempDir()
 	prov := llmtest.NewMockProvider()
 	exec := agent.NewExecutor(dir)
-	ctxMgr := contextmgr.NewManager(prov, contextmgr.Settings{ContextLimit: 1000})
+	ctxMgr := contextmgr.NewManager(prov, contextmgr.Settings{ContextLimit: testContextLimit})
 	a := agent.NewAgent(prov, exec, ctxMgr)
 	store := session.NewStoreWithOptions(false, session.StoreOptions{}) // disabled: Store.Delete will fail
 	a.SessionStore = store
@@ -601,7 +601,7 @@ func TestPruneKeepsEvictedSession(t *testing.T) {
 	dir := t.TempDir()
 	prov := llmtest.NewMockProvider()
 	exec := agent.NewExecutor(dir)
-	ctxMgr := contextmgr.NewManager(prov, contextmgr.Settings{ContextLimit: 1000})
+	ctxMgr := contextmgr.NewManager(prov, contextmgr.Settings{ContextLimit: testContextLimit})
 	a := agent.NewAgent(prov, exec, ctxMgr)
 	store := session.NewStoreWithOptions(true, session.StoreOptions{MaxCount: 2})
 	a.SessionStore = store

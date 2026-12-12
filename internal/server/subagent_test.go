@@ -651,7 +651,7 @@ func (p *blockingProvider) GenerateResponseStream(ctx context.Context, _ []llm.M
 	<-ctx.Done()
 	return nil, ctx.Err()
 }
-func (p *blockingProvider) ModelContextLimit(context.Context) (int, error) { return 1000, nil }
+func (p *blockingProvider) ModelContextLimit(_ context.Context) (int, error) { return testContextLimit, nil }
 
 // TestTruncateJobRuneSafe verifies the 200-byte job cap never splits a
 // multi-byte rune at the cut point (a byte cut could store invalid UTF-8

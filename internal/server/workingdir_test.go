@@ -54,7 +54,7 @@ func TestWorkingDirChangeRequiresGlobalMode(t *testing.T) {
 		dir := t.TempDir()
 		prov := llmtest.NewMockProvider()
 		exec := agent.NewExecutor(dir)
-		ctxMgr := contextmgr.NewManager(prov, contextmgr.Settings{ContextLimit: 1000})
+		ctxMgr := contextmgr.NewManager(prov, contextmgr.Settings{ContextLimit: testContextLimit})
 		a := agent.NewAgent(prov, exec, ctxMgr)
 		a.GlobalMode = true
 		store := session.NewStoreWithOptions(true, session.StoreOptions{})

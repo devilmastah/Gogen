@@ -196,8 +196,8 @@ func (a *Agent) RestoreSessionLocal(snap SessionSnapshot, newSessionID string) {
 	// Pre-warm the context limit from the snapshot so the first ContextStats
 	// call after restore sees the correct max context size immediately,
 	// without waiting for the async ValidateRestoredModel refresh.
-	if a.Context != nil && snap.ContextLimit > 0 {
-		a.Context.SetContextLimit(snap.ContextLimit)
+	if a.Context != nil {
+		a.Context.RestoreLimit(snap.ContextLimit)
 	}
 
 	a.compareViewOnRestore(prevSessionID, newSessionID)
@@ -794,11 +794,10 @@ func (a *Agent) resetSaveTracking() {
 // so the per-append encode cost is paid only in the common complete-cache
 // case.
 func (a *Agent) appendMessage(m llm.Message) {
+	// Only Deep Dive treats a continuation as part of the protected task.
+	newRequest := contextmgr.IsRequest(m) && !(a.Context.DeepDive() && contextmgr.IsContinuation(m))
 	a.statsMu.Lock()
-	// A new user request replaces the one condensation kept. A tool
-	// result and a machine notice do not, so the emergency tier does
-	// not summarize that request on the tool round that follows.
-	if contextmgr.IsRequest(m) {
+	if newRequest {
 		a.compactionGuards.condensationKeptRequest = ""
 	}
 	a.Messages = append(a.Messages, m)

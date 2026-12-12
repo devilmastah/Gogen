@@ -70,7 +70,7 @@ func TestCmdContextMode(t *testing.T) {
 
 	setThreshold(0)
 	m.dispatchCommand("/contextmode deep_dive")
-	if !strings.Contains(strings.Join(m.chatLines, "\n"), "auto-compaction is off") {
+	if !strings.Contains(strings.Join(m.chatLines, "\n"), "auto-compaction is off, use /compact") {
 		t.Fatalf("compact_threshold 0 note missing: %s", strings.Join(m.chatLines, "\n"))
 	}
 }

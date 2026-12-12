@@ -22,6 +22,9 @@ type TurnContext struct {
 // recordTurnUsage stores the API usage and records a baseline so ContextStats
 // can use the API's exact prompt_tokens for the context indicator.
 func (a *Agent) recordTurnUsage(u *llm.Usage) {
+	if a.Context != nil {
+		a.Context.NoteInference()
+	}
 	if u == nil {
 		return
 	}
@@ -48,6 +51,16 @@ func (a *Agent) clearTurnUsage() {
 	a.apiBaselinePromptTokens = 0
 	a.apiBaselineMsgCount = 0
 	a.statsMu.Unlock()
+}
+
+// InvalidateProviderContext drops the previous endpoint's window and token
+// baseline even when the new endpoint serves the very same model ID. The
+// next request resolves the window without blocking a settings save on I/O.
+func (a *Agent) InvalidateProviderContext() {
+	if a.Context != nil {
+		a.Context.InvalidateContextLimit()
+	}
+	a.clearTurnUsage()
 }
 
 // ContextStats is a read-only probe of current context usage.
@@ -94,12 +107,13 @@ func (a *Agent) ContextStats(ctx context.Context) TurnContext {
 	// mode switch (data race on a.WorkingDir / a.Mode).
 	workingDir := a.WorkingDir
 	mode := a.Mode
+	mcpHint := a.mcpToolHint()
 	a.statsMu.RUnlock()
 
 	view := msgs
 	if a.Context != nil {
 		// Use cached profile only — do not run DetectProjectProfile here.
-		view = buildSystemView(msgs, a.systemPromptBase(workingDir), a.ProjectFilePath, a.EffectiveGuidelines(), projectProfile, mode, a.mcpToolHint())
+		view = buildSystemView(msgs, SystemPrompt(workingDir), a.ProjectFilePath, a.EffectiveGuidelines(), projectProfile, mode, mcpHint)
 	}
 
 	var snap contextmgr.ContextSnapshot
@@ -115,6 +129,11 @@ func (a *Agent) ContextStats(ctx context.Context) TurnContext {
 	// messages that were in the last request, then add local estimates
 	// for any messages appended since then.
 	applyAPIBaseline(&snap, msgs, counts, lastUsage, baselinePromptTokens, baselineMsgCount, a.Context != nil)
+	if snap.UsageSource == "estimate" && len(msgs) > 0 {
+		// Provider prompt counts already include schemas. Before the first
+		// response or after a reshape the local view contains only messages.
+		snap.SetUsage(snap.Used+contextmgr.EstimateToolTokens(a.llmTools()), "estimate")
+	}
 
 	stats := TurnContext{
 		Snapshot:  snap,
@@ -237,10 +256,7 @@ func applyAPIBaseline(snap *contextmgr.ContextSnapshot, msgs []llm.Message, coun
 		// Keep the locally computed estimate instead.
 		return
 	}
-	snap.Used = baseline
-	if snap.Limit > 0 {
-		snap.Percent = float64(baseline) / float64(snap.Limit)
-	}
+	snap.SetUsage(baseline, "provider")
 }
 
 // HandleContextCommand processes /context.
@@ -293,6 +309,16 @@ func FormatContextDetail(stats TurnContext) string {
 		fmt.Fprintf(&b, "  (%d%%)", pct)
 	}
 	b.WriteString("\n")
+	if snap.ContextSource != "" {
+		usage := "local estimate"
+		if snap.UsageSource == "provider" {
+			usage = "provider + estimated additions"
+		}
+		fmt.Fprintf(&b, "  Window:   %s · %d reserved\n  Usage:    %s\n", snap.ContextSource, snap.ReserveTokens, usage)
+		if snap.ContextHint != "" {
+			fmt.Fprintf(&b, "  %s\n", snap.ContextHint)
+		}
+	}
 	if snap.CompactDisabled {
 		fmt.Fprintf(&b, "  Compact:  off\n")
 	} else if snap.CompactAt > 0 {

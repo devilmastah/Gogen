@@ -119,7 +119,7 @@ func startCompactTestServer(t *testing.T) (*Server, *agent.Agent, *compactBlocki
 	t.Cleanup(stub.releaseSummarizer) // never leak a blocked summarizer goroutine
 	dir := t.TempDir()
 	exec := agent.NewExecutor(dir)
-	ctxMgr := contextmgr.NewManager(stub, contextmgr.Settings{ContextLimit: 1000})
+	ctxMgr := contextmgr.NewManager(stub, contextmgr.Settings{ContextLimit: testContextLimit})
 	a := agent.NewAgent(stub, exec, ctxMgr)
 	store := session.NewStoreWithOptions(true, session.StoreOptions{})
 	a.SessionStore = store

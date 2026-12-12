@@ -49,9 +49,9 @@ func (p *probeStreamStub) GenerateResponseStream(_ context.Context, _ []llm.Mess
 	return &llm.StreamResult{Content: "ok", Usage: usage}, nil
 }
 
-func (p *probeStreamStub) ModelContextLimit(context.Context) (int, error) { return 1000, nil }
+func (p *probeStreamStub) ModelContextLimit(_ context.Context) (int, error) { return testContextLimit, nil }
 func (p *probeStreamStub) ListModels(context.Context) ([]llm.ModelInfo, error) {
-	return []llm.ModelInfo{{ID: "probe", ContextLimit: 1000, Current: true}}, nil
+	return []llm.ModelInfo{{ID: "probe", ContextLimit: testContextLimit, Current: true}}, nil
 }
 func (p *probeStreamStub) SetModel(string) error   { return nil }
 func (p *probeStreamStub) ModelName() string       { return "probe" }
@@ -64,7 +64,7 @@ func (p *probeStreamStub) SetThinkingLevel(string) {}
 // Run with -race to catch regressions.
 func TestServerConfigProbeConcurrentWithTurn(t *testing.T) {
 	provider := &probeStreamStub{}
-	ctxMgr := contextmgr.NewManager(provider, contextmgr.Settings{ContextLimit: 1000})
+	ctxMgr := contextmgr.NewManager(provider, contextmgr.Settings{ContextLimit: testContextLimit})
 	a := agent.NewAgent(provider, agent.NewExecutor(t.TempDir()), ctxMgr)
 	s := newTestServer(t, a, &config.Config{})
 	rt := s.registry.first()

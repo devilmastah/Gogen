@@ -205,6 +205,8 @@ type Model struct {
 	settingsHover  int
 	settingsEdit   *settingsEdit
 	settingsDirty  bool
+	// Refresh the status bar once on close, even after an explicit save.
+	settingsContextChanged bool
 	// settingsScrollFree is set by the wheel: the window keeps the wheel's
 	// position instead of snapping back to the cursor, until the next key press
 	// (which re-anchors it on the cursor before acting).

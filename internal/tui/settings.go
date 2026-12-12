@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"gogen/internal/agent"
+	"gogen/internal/codeindex"
 	"gogen/internal/config"
 	"gogen/internal/contextmgr"
 	"gogen/internal/onoff"
@@ -49,6 +50,9 @@ type settingsRow struct {
 	group string
 	label string
 	kind  settingsKind
+	// override is the context_overrides key toggled by this row in Custom.
+	// The context limit has its own sentinel (0 = detect), never a CSV key.
+	override string
 	// allowed is the cyclable set for settingsOnOff/settingsEnum. The order
 	// is the display order; the first entry is shown when the overlay is
 	// empty (a zero value means "use the default").
@@ -113,6 +117,10 @@ var settingsTable = []settingsRow{
 		}},
 
 	// --- Context ------------------------------------------------------
+	{key: "contextManagement", group: "Context", label: "Context management", kind: settingsEnum,
+		allowed: []string{"auto", "custom", "manual"},
+		get:     func(c *config.Config) string { return contextManagement(c.ContextManagement) },
+		set:     func(c *config.Config, v string) { c.ContextManagement = v }},
 	{key: "contextLimit", group: "Context", label: "Context limit", kind: settingsInt,
 		min: 0, max: 10000000, step: 1000,
 		get: func(c *config.Config) string { return strconv.Itoa(c.ContextLimit) },
@@ -122,7 +130,8 @@ var settingsTable = []settingsRow{
 			}
 		}},
 	{key: "compactThreshold", group: "Context", label: "Compact threshold", kind: settingsFloat,
-		min: 0, max: 1, step: 0.05,
+		override: "compact_threshold",
+		min:      0, max: 1, step: 0.05,
 		get: func(c *config.Config) string { return strconv.FormatFloat(c.CompactThreshold, 'f', -1, 64) },
 		set: func(c *config.Config, v string) {
 			if f, err := strconv.ParseFloat(v, 64); err == nil {
@@ -130,7 +139,8 @@ var settingsTable = []settingsRow{
 			}
 		}},
 	{key: "compactKeepRecentMessages", group: "Context", label: "Keep recent messages", kind: settingsInt,
-		min: 0, max: 200, step: 1,
+		override: "compact_keep_recent_messages",
+		min:      0, max: 200, step: 1,
 		get: func(c *config.Config) string { return strconv.Itoa(c.CompactKeepRecentMessages) },
 		set: func(c *config.Config, v string) {
 			if n, err := strconv.Atoi(v); err == nil {
@@ -138,7 +148,8 @@ var settingsTable = []settingsRow{
 			}
 		}},
 	{key: "maxToolResultBytes", group: "Context", label: "Max tool result bytes", kind: settingsInt,
-		min: 0, max: 100000000, step: 4096,
+		override: "max_tool_result_bytes",
+		min:      0, max: 100000000, step: 4096,
 		get: func(c *config.Config) string { return strconv.Itoa(c.MaxToolResultBytes) },
 		set: func(c *config.Config, v string) {
 			if n, err := strconv.Atoi(v); err == nil {
@@ -146,7 +157,8 @@ var settingsTable = []settingsRow{
 			}
 		}},
 	{key: "compactReserveTokens", group: "Context", label: "Compact reserve tokens", kind: settingsInt,
-		min: 0, max: 1000000, step: 500,
+		override: "compact_reserve_tokens",
+		min:      0, max: 1000000, step: 500,
 		get: func(c *config.Config) string { return strconv.Itoa(c.CompactReserveTokens) },
 		set: func(c *config.Config, v string) {
 			if n, err := strconv.Atoi(v); err == nil {
@@ -158,9 +170,10 @@ var settingsTable = []settingsRow{
 		get:     func(c *config.Config) string { return c.CompactLastResort },
 		set:     func(c *config.Config, v string) { c.CompactLastResort = v }},
 	{key: "smartCompact", group: "Context", label: "Smart compact", kind: settingsOnOff,
-		allowed: []string{"off", "on"},
-		get:     func(c *config.Config) string { return c.SmartCompact },
-		set:     func(c *config.Config, v string) { c.SmartCompact = v }},
+		override: "smart_compact",
+		allowed:  []string{"off", "on"},
+		get:      func(c *config.Config) string { return c.SmartCompact },
+		set:      func(c *config.Config, v string) { c.SmartCompact = v }},
 	{key: "contextMode", group: "Context", label: "Context mode", kind: settingsEnum,
 		allowed: []string{config.DefaultContextMode, config.ContextModeDeepDive},
 		get:     func(c *config.Config) string { return c.ContextMode },
@@ -295,6 +308,14 @@ var settingsTable = []settingsRow{
 				// Same normalization the config registry applies in its set
 				// closure: out-of-range values clamp, overlap < lines.
 				c.CodeIndexChunkLines, c.CodeIndexChunkOverlap = config.NormalizeCodeIndexChunk(c.CodeIndexChunkLines, c.CodeIndexChunkOverlap)
+			}
+		}},
+	{key: "codeIndexEmbedTokens", group: "Index", label: "Embed request tokens", kind: settingsInt,
+		min: 256, max: 1048576, step: 256,
+		get: func(c *config.Config) string { return strconv.Itoa(c.CodeIndexEmbedTokenLimit()) },
+		set: func(c *config.Config, v string) {
+			if n, err := strconv.Atoi(v); err == nil {
+				c.CodeIndexEmbedTokens = codeindex.EmbedTokenLimit(n)
 			}
 		}},
 	{key: "codeIndexChunkOverlap", group: "Index", label: "Chunk overlap", kind: settingsInt,
@@ -483,26 +504,17 @@ func applySetting(h *settingsHost, key string, c *config.Config) {
 			ws.Exec.SetIdleTimeout(time.Duration(c.CommandIdleTimeoutSecs) * time.Second)
 		}
 	case "contextLimit":
-		h.eachContext(func(s *contextmgr.Settings) { s.ContextLimit = c.ContextLimit })
-	case "compactThreshold":
-		h.eachContext(func(s *contextmgr.Settings) { s.CompactThreshold = c.CompactThreshold })
-	case "compactKeepRecentMessages":
-		h.eachContext(func(s *contextmgr.Settings) { s.CompactKeepRecentMessages = c.CompactKeepRecentMessages })
-	case "maxToolResultBytes":
-		// The executor bounds in-memory command output at the same cap the
-		// context managers apply to tool results (0 = no cap) — same pairing
-		// as the web field's applyLive.
-		if ws != nil {
-			ws.Exec.SetMaxToolOutputBytes(c.MaxToolResultBytes)
-		}
-		h.eachContext(func(s *contextmgr.Settings) { s.MaxToolResultBytes = c.MaxToolResultBytes })
-	case "compactReserveTokens":
-		h.eachContext(func(s *contextmgr.Settings) { s.CompactReserveTokens = c.CompactReserveTokens })
+		h.eachAgent(func(a *agent.Agent) {
+			if a.Context != nil {
+				// A user can explicitly pin the current detected value.
+				a.Context.SetConfiguredLimit(c.ContextLimit)
+			}
+		})
+	case "contextManagement", "contextOverrides", "compactThreshold", "compactKeepRecentMessages",
+		"maxToolResultBytes", "compactReserveTokens", "smartCompact":
+		h.applyContextPolicy(key, c)
 	case "compactLastResort":
 		h.eachContext(func(s *contextmgr.Settings) { s.CompactLastResort = c.CompactLastResort })
-	case "smartCompact":
-		on := onoff.Enabled(c.SmartCompact)
-		h.eachAgent(func(a *agent.Agent) { a.SetSmartCompact(on) })
 	case "contextMode":
 		deepDive := c.DeepDiveContext()
 		h.eachAgent(func(a *agent.Agent) { a.SetDeepDive(deepDive) })

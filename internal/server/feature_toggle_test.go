@@ -297,7 +297,7 @@ func TestFeatureTogglePersistPreservesSecretsGlobalMode(t *testing.T) {
 	}
 	stub := newBlockingStub()
 	exec := agent.NewExecutor(dir)
-	ctxMgr := contextmgr.NewManager(stub, contextmgr.Settings{ContextLimit: 1000})
+	ctxMgr := contextmgr.NewManager(stub, contextmgr.Settings{ContextLimit: testContextLimit})
 	a := agent.NewAgent(stub, exec, ctxMgr)
 	a.GlobalMode = true
 	a.SessionStore = session.NewStoreWithOptions(true, session.StoreOptions{})

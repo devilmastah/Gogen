@@ -5,7 +5,6 @@ import (
 	"sync"
 	"testing"
 
-	"gogen/internal/config"
 )
 
 // flakyLimitProvider reports a configurable context window, simulating a
@@ -49,9 +48,7 @@ func noLimitRetryThrottle(t *testing.T) {
 
 // TestUnresolvedContextLimitIsRetried pins the retry contract: a session
 // restored with a pre-warmed limit whose re-probe cannot resolve the window
-// (provider reports 0) keeps the value on display but leaves it marked
-// unresolved, so a later probe picks up the real window instead of pinning
-// the display fallback for the session's lifetime.
+// (provider reports 0) must not budget against the previous model's limit.
 func TestUnresolvedContextLimitIsRetried(t *testing.T) {
 	noLimitRetryThrottle(t)
 
@@ -61,8 +58,8 @@ func TestUnresolvedContextLimitIsRetried(t *testing.T) {
 
 	// The new model's window cannot be resolved yet.
 	m.RefreshAfterModelChange(context.Background())
-	if got := m.ContextLimit(); got != 64000 {
-		t.Fatalf("limit after failed refresh = %d, want the pre-warmed 64000 kept", got)
+	if got := m.ContextLimit(); got != 0 || m.BudgetLimit() != provisionalWindow {
+		t.Fatalf("limit after failed refresh = %d, want an unknown window with a provisional budget", got)
 	}
 	if m.Snapshot(nil, nil).LimitResolved {
 		t.Fatal("unresolved window must not be reported as resolved")
@@ -120,8 +117,8 @@ func TestUnresolvedContextLimitNotStampedResolved(t *testing.T) {
 	if snap.LimitResolved {
 		t.Fatal("unresolved window must not be reported as resolved")
 	}
-	if snap.Limit != config.DefaultContextLimit {
-		t.Fatalf("snapshot limit = %d, want the %d display fallback", snap.Limit, config.DefaultContextLimit)
+	if snap.Limit != provisionalWindow || snap.ContextSource != "fallback" {
+		t.Fatalf("snapshot = %+v, want the %d provisional budget", snap, provisionalWindow)
 	}
 	if got := m.ResolvedContextLimit(); got != 0 {
 		t.Fatalf("ResolvedContextLimit = %d, want 0 (unresolved)", got)

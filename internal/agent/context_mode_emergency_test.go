@@ -392,7 +392,8 @@ func TestEmergencyOverWindowLeavesRequestForCondensation(t *testing.T) {
 	a.appendMessage(llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "call_1", Name: "read_file"}}})
 	a.appendMessage(llm.Message{Role: "tool", ToolCallID: "call_1", Content: strings.Repeat("x", 64000)})
 	_ = a.ContextStats(context.Background())
-	if a.outgoingViewEstimate(a.rebuildView()) < ctxMgr.ContextLimit() {
+	setLimitOverEstimate(t, a, ctxMgr, 1000)
+	if a.outgoingViewEstimate(a.rebuildView()) < ctxMgr.RequestLimit() {
 		t.Fatal("test setup: estimate under the window")
 	}
 
@@ -430,7 +431,7 @@ func TestEmergencyOverWindowLeavesRequestForCondensation(t *testing.T) {
 	if !condensed {
 		t.Fatal("preflight did not condense the tool result")
 	}
-	if est := a.outgoingViewEstimate(out); est >= ctxMgr.ContextLimit() {
+	if est := a.outgoingViewEstimate(out); est >= ctxMgr.RequestLimit() {
 		t.Fatalf("estimate %d still over the window", est)
 	}
 	if atomic.LoadInt64(&provider.calls) <= before {
@@ -452,7 +453,8 @@ func TestEmergencySmallerSummaryDoesNotEatTheTool(t *testing.T) {
 	a.appendMessage(llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "call_1", Name: "read_file"}}})
 	a.appendMessage(llm.Message{Role: "tool", ToolCallID: "call_1", Content: toolBody})
 	_ = a.ContextStats(context.Background())
-	if a.outgoingViewEstimate(a.rebuildView()) < ctxMgr.ContextLimit() {
+	setLimitOverEstimate(t, a, ctxMgr, 1000)
+	if a.outgoingViewEstimate(a.rebuildView()) < ctxMgr.RequestLimit() {
 		t.Fatal("test setup: estimate under the window")
 	}
 	if !a.leaveForCondensation() {
@@ -482,7 +484,8 @@ func TestEmergencyHeadCondensesInsteadOfRequest(t *testing.T) {
 	a.appendMessage(llm.Message{Role: "user", Content: head})
 	a.appendMessage(llm.Message{Role: "user", Content: request})
 	_ = a.ContextStats(context.Background())
-	if a.outgoingViewEstimate(a.rebuildView()) < ctxMgr.ContextLimit() {
+	setLimitOverEstimate(t, a, ctxMgr, 1000)
+	if a.outgoingViewEstimate(a.rebuildView()) < ctxMgr.RequestLimit() {
 		t.Fatal("test setup: estimate under the window")
 	}
 	if !a.leaveForCondensation() {
@@ -507,7 +510,7 @@ func TestEmergencyHeadCondensesInsteadOfRequest(t *testing.T) {
 	if !hasContent(a.Messages, request) || hasContent(a.Messages, head) {
 		t.Fatal("preflight did not condense the head and keep the request")
 	}
-	if est := a.outgoingViewEstimate(out); est >= ctxMgr.ContextLimit() {
+	if est := a.outgoingViewEstimate(out); est >= ctxMgr.RequestLimit() {
 		t.Fatalf("estimate %d still over the window", est)
 	}
 }
@@ -527,7 +530,8 @@ func TestEmergencyOtherSummaryDoesNotClearTheWindow(t *testing.T) {
 	a.appendMessage(llm.Message{Role: "assistant", Content: middle})
 	a.appendMessage(llm.Message{Role: "user", Content: request})
 	_ = a.ContextStats(context.Background())
-	if a.outgoingViewEstimate(a.rebuildView()) < ctxMgr.ContextLimit() {
+	setLimitOverEstimate(t, a, ctxMgr, 1000)
+	if a.outgoingViewEstimate(a.rebuildView()) < ctxMgr.RequestLimit() {
 		t.Fatal("test setup: estimate under the window")
 	}
 	if !a.leaveForCondensation() {
@@ -567,7 +571,8 @@ func TestEmergencyLaterPinLeavesEarlierTool(t *testing.T) {
 	a.appendMessage(llm.Message{Role: "tool", ToolCallID: "call_1", Content: toolBody})
 	a.appendMessage(llm.Message{Role: "tool", ToolCallID: "call_2", Content: "pinned-tail"})
 	_ = a.ContextStats(context.Background())
-	if a.outgoingViewEstimate(a.rebuildView()) < ctxMgr.ContextLimit() {
+	setLimitOverEstimate(t, a, ctxMgr, 1000)
+	if a.outgoingViewEstimate(a.rebuildView()) < ctxMgr.RequestLimit() {
 		t.Fatal("test setup: estimate under the window")
 	}
 	pm := NewPinManager()

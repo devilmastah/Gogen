@@ -63,7 +63,7 @@ func TestQuitRestartDoesNotBloatHistory(t *testing.T) {
 	}
 	prov := llmtest.NewMockProvider()
 	exec := agent.NewExecutor(dir)
-	ctxMgr := contextmgr.NewManager(prov, contextmgr.Settings{ContextLimit: 1000})
+	ctxMgr := contextmgr.NewManager(prov, contextmgr.Settings{ContextLimit: testContextLimit})
 	a2 := agent.NewAgent(prov, exec, ctxMgr)
 	a2.SessionStore = store
 	a2.SessionID = id

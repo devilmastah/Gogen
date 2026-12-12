@@ -140,10 +140,15 @@ func (a *Agent) runTurn(ctx context.Context, h *llm.StreamHandlers, first bool) 
 		return nil, ctx.Err()
 	}
 	view, err := a.prepareMessages(ctx, h)
+	if err == nil && a.Context != nil {
+		// Preflight can exhaust all safe rewrites (a pinned tail, an image,
+		// or just the system prompt and tools). Never send that request or
+		// mistake this local diagnostic for a provider refusal and retry.
+		if size, limit := a.outgoingViewEstimate(view), a.Context.RequestLimit(); size >= limit {
+			err = fmt.Errorf("request needs ~%d input tokens; the %d-token context budget allows %d after the response reserve. Shorten the input, try /compact, or check the window and reserve settings", size, a.Context.BudgetLimit(), limit)
+		}
+	}
 	if err != nil {
-		// The pre-flight check could not make the request fit and the
-		// last-resort mode is "error" (Phase 0e): the diagnostic is
-		// returned instead of letting the provider refuse the request.
 		finishStreamUI(h)
 		a.RepairOrphanToolCalls()
 		a.FlushSession()
@@ -170,7 +175,11 @@ func (a *Agent) runTurn(ctx context.Context, h *llm.StreamHandlers, first bool) 
 	a.Provider.SetThinkingLevel(string(a.ThinkingLevel))
 	tools, allowed := a.llmTools(), a.AllowedToolNames()
 	logToolDefinitions(a.Mode, tools, allowed)
-	result, err := a.Provider.GenerateResponseStream(ctx, view, allowed, tools, h)
+	// Preparation can resolve a window, cap tools, rebuild counts, or
+	// replace history. Only the resulting prompt belongs to this stream.
+	stream, reset := a.armSmartCompactStream(h)
+	reset()
+	result, err := a.Provider.GenerateResponseStream(ctx, view, allowed, tools, stream)
 	if err != nil {
 		finishStreamUI(h)
 		if ctx.Err() != nil {
@@ -502,8 +511,6 @@ func (a *Agent) StreamProcessInputWithImages(ctx context.Context, input string, 
 	// on. The deferred event reads the named result so a failed turn reports
 	// its error.
 	h = a.observeStreamHandlers(h)
-	var resetSmartCompact func()
-	h, resetSmartCompact = a.armSmartCompactStream(h)
 	a.fireTurnEvent(a.newTurnEvent(TurnPhaseStarted))
 	defer func() {
 		ev := a.newTurnEvent(TurnPhaseEnded)
@@ -540,7 +547,6 @@ func (a *Agent) StreamProcessInputWithImages(ctx context.Context, input string, 
 			a.FlushSession()
 			return "", nil
 		}
-		resetSmartCompact()
 		result, err := a.runTurn(ctx, h, first)
 		if err != nil {
 			// Phase 3: a provider context-window refusal recovers in-loop

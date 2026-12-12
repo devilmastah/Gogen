@@ -96,7 +96,13 @@ func (p *toolRoundProvider) SetThinkingLevel(string) {
 func newPersistTestAgent(t *testing.T, prov llm.LLMProvider, store SessionPersister) *Agent {
 	t.Helper()
 	exec := NewExecutor(t.TempDir())
-	ctxMgr := contextmgr.NewManager(prov, contextmgr.Settings{ContextLimit: 1000})
+	// Keep a real response reserve under a window large enough for the
+	// system prompt and tools; RequestLimit must stay above wire overhead
+	// or runTurn refuses before any tool round starts.
+	ctxMgr := contextmgr.NewManager(prov, contextmgr.Settings{
+		ContextLimit:         128000,
+		CompactReserveTokens: 4000,
+	})
 	a := NewAgent(prov, exec, ctxMgr)
 	a.SessionStore = store
 	a.SessionID = "test-sess"

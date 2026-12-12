@@ -765,42 +765,6 @@
             box-shadow: 0 0 0 3px var(--warn-bg);
         }
 
-        /* ===== Near-compact banner (shown when context is about to compact) ===== */
-        #near-compact-banner {
-            display: flex;
-            align-items: center;
-            gap: 10px;
-            padding: 6px 16px;
-            font-size: 0.82em;
-            color: var(--warn);
-            background: var(--warn-bg);
-            border-top: 1px solid var(--border);
-            flex-shrink: 0;
-        }
-        #near-compact-banner #ncb-text {
-            flex: 1;
-            min-width: 0;
-            overflow: hidden;
-            text-overflow: ellipsis;
-            white-space: nowrap;
-        }
-        #near-compact-banner button {
-            padding: 3px 10px;
-            font-size: 0.8em;
-            background: transparent;
-            border: 1px solid var(--warn);
-            color: var(--warn);
-            border-radius: var(--radius-sm);
-            flex-shrink: 0;
-        }
-        #near-compact-banner button:hover:not(:disabled) { background: var(--warn-bg); }
-        #near-compact-banner #ncb-dismiss-btn {
-            border: none;
-            padding: 2px 6px;
-            opacity: 0.7;
-        }
-        #near-compact-banner #ncb-dismiss-btn:hover { opacity: 1; }
-
         /* ===== Condensed banner (Phase 0e: a message was condensed to fit the window) ===== */
         #condensed-banner {
             display: flex;
@@ -3880,12 +3844,6 @@
 
         @media (max-width: 720px) {
             .provider-form { grid-template-columns: 1fr; }
-            #near-compact-banner { flex-wrap: wrap; }
-            #near-compact-banner #ncb-text {
-                white-space: normal;
-                overflow: visible;
-                text-overflow: clip;
-            }
         }
 
         @media (max-width: 480px) {
@@ -3957,7 +3915,7 @@
         .tb-arrow .icon { width: 0.9em; height: 0.9em; }
         .tool-toggle .icon, .term-tab-close .icon, .term-more-close .icon,
         .session-row-del .icon, .attachment-remove .icon,
-        #ncb-dismiss-btn .icon, #condensed-banner-dismiss .icon,
+        #condensed-banner-dismiss .icon,
         #settings-close-btn .icon, #keybindings-close-btn .icon,
         #terminal-more .icon, #terminal-chevron .icon {
             width: 0.85em;

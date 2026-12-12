@@ -27,7 +27,7 @@ func TestMCPCRUDViaWS(t *testing.T) {
 	// is immutable after NewServer, so a test must not assign it later (the
 	// config push goroutines read it).
 	exec := agent.NewExecutor(dir)
-	ctxMgr := contextmgr.NewManager(stub, contextmgr.Settings{ContextLimit: 1000})
+	ctxMgr := contextmgr.NewManager(stub, contextmgr.Settings{ContextLimit: testContextLimit})
 	a := agent.NewAgent(stub, exec, ctxMgr)
 	a.SessionStore = session.NewStoreWithOptions(true, session.StoreOptions{})
 	s := newTestServer(t, a, &config.Config{

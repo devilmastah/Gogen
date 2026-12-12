@@ -60,7 +60,7 @@ func newAgent(cfg *config.Config, isGlobalMode bool, restoreSession bool) (*agen
 	// The executor bounds in-memory command output at the same cap the
 	// context manager later applies to tool results; 0 (explicit "no cap")
 	// passes through unbounded.
-	exec.SetMaxToolOutputBytes(cfg.MaxToolResultBytes)
+	exec.SetMaxToolOutputBytes(cfg.ToolOutputCap())
 	if cfg.CommandIdleTimeoutSecs > 0 {
 		exec.SetIdleTimeout(time.Duration(cfg.CommandIdleTimeoutSecs) * time.Second)
 	}

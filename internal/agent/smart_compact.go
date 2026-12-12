@@ -88,43 +88,38 @@ func (a *Agent) armSmartCompactStream(h *llm.StreamHandlers) (*llm.StreamHandler
 		}
 	}
 	prevStop := h.StopStream
-	// base is the conversation total at the START of the current round. Round
-	// boundaries are the only places messages are appended, so it cannot change
-	// DURING a round — and StopStream is consulted on every streamed chunk,
-	// where compactionTokenTotal's walk over every message count (plus, without
-	// a fresh provider baseline, a system-suffix rebuild and hash) was pure
-	// repetition. -1 means "not applicable" (feature off, or no stop point).
-	var base atomic.Int64
-	base.Store(-1)
-	recomputeBase := func() {
-		if !a.smartCompactEnabled() || a.Context == nil || a.Context.SmartCompactStopAt() <= 0 {
-			base.Store(-1)
-			return
-		}
-		base.Store(int64(a.compactionTokenTotal()))
-	}
+	// StopStream runs per chunk. Calculate the generation allowance just
+	// once from the prepared prompt, never from the pre-compaction history.
+	var allowance atomic.Int64
 	local.StopStream = func() bool {
 		if prevStop != nil && prevStop() {
 			return true
 		}
-		if !a.smartCompactEnabled() || a.Context == nil {
-			return false
-		}
-		stopAt := a.Context.SmartCompactStopAt()
-		if stopAt <= 0 {
-			return false
-		}
-		total := int(base.Load())
-		if total < 0 {
-			return false
-		}
-		return total+int(gen.Load()/4) >= stopAt
+		limit := allowance.Load()
+		return limit > 0 && gen.Load()/4 >= limit
 	}
-	// The reset runs at every round start, which is exactly when the cached
-	// base can legitimately change.
 	return &local, func() {
 		gen.Store(0)
-		recomputeBase()
+		allowance.Store(0)
+		if !a.smartCompactEnabled() {
+			return
+		}
+		snap := a.snapshotBaselineState()
+		base := max(snap.cachedLocalTotal(a.wireOverheadTokens()), snap.providerTotal(a.Context))
+		if !snap.complete {
+			base = a.outgoingViewEstimate(a.rebuildView())
+		}
+		// The soft stop leaves room for a summary, so a valid prompt can
+		// already reach it. Allow the response preflight reserved instead
+		// of cutting on the first chunk. If automatic summaries are off,
+		// there is no reason to stop early to make room for one.
+		s := a.Context.EffectiveSettings()
+		left := s.ContextLimit - base
+		n := max(a.Context.SmartCompactStopAt()-base, s.CompactReserveTokens)
+		if s.CompactThreshold == 0 || n <= 0 {
+			n = left
+		}
+		allowance.Store(int64(min(n, left)))
 	}
 }
 
@@ -174,7 +169,9 @@ func (a *Agent) smartCompactBeforeTools(ctx context.Context, h *llm.StreamHandle
 	// Same gate as a user-message compact. A threshold of 0 or a short
 	// history does not call the summarizer and does not arm the shared
 	// backoff. A finished tool call still runs below.
-	shrunk := a.compactIfDue(ctx, h)
+	// The generated round crossed the threshold (or stopped at the stream
+	// limit), but it isn't in Messages yet. Summarize only the prior history.
+	shrunk := a.compactForPressure(ctx, h, true)
 	if !complete && !res.BudgetStop {
 		// The stream finished. A broken tool call takes the normal path,
 		// which reports the argument error and continues.
@@ -270,15 +267,20 @@ func (a *Agent) smartCompactHaltMessage() string {
 // The progress guard (compactionGuards.emergency) stops a hot loop of
 // repeated failures at an unchanged message count.
 func (a *Agent) compactIfDue(ctx context.Context, h *llm.StreamHandlers) bool {
+	return a.compactForPressure(ctx, h, false)
+}
+
+func (a *Agent) compactForPressure(ctx context.Context, h *llm.StreamHandlers, replyPressure bool) bool {
 	if a == nil || a.Context == nil {
 		return false
 	}
-	if !a.Context.AutoCompactEnabled() {
+	if !a.Context.AutoCompactEnabled() || a.Context.RequestLimit() <= a.wireOverheadTokens() {
 		return false
 	}
 	total := a.compactionTokenTotal()
 	emergency := a.emergencyCompactDue(total)
-	if !((a.shouldCompactUsingCounts() && a.compactAttemptDue()) || emergency) {
+	due := replyPressure && len(a.Messages) > a.Context.CompactKeepRecentMessages()+1
+	if !emergency && (!a.compactAttemptDue() || (!due && !a.shouldCompactUsingCounts())) {
 		return false
 	}
 	beforeN := len(a.Messages)

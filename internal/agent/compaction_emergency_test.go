@@ -614,10 +614,14 @@ func TestEmergencySkippedWhenCountsIncomplete(t *testing.T) {
 	if a.emergencyCompactDue(a.compactionTokenTotal()) {
 		t.Fatal("emergency tier fired on an incomplete count cache")
 	}
-	a.prepareMessages(context.Background(), nil)
-	// Whatever the normal tier's full-estimate fallback decides, the
-	// emergency tier must not have run (its guard stays unset).
+	// Exercise the boundary tier alone. After backfill, request preflight
+	// must independently honor the high provider count and set its guard.
+	a.compactIfDue(context.Background(), nil)
 	if _, guard := compactState(a); guard != 0 {
 		t.Fatalf("incomplete-cache attempt set the emergency guard to %d, want 0", guard)
+	}
+	a.prepareMessages(context.Background(), nil)
+	if _, guard := compactState(a); guard != len(a.Messages) {
+		t.Fatalf("failed preflight left guard at %d, want %d", guard, len(a.Messages))
 	}
 }

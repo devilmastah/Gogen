@@ -164,16 +164,20 @@ func TestAppendToolResultSpillsOversizedResult(t *testing.T) {
 	}
 }
 
-// TestAppendToolResultSkipsAlreadyTruncated pins the upstream-marker rule:
-// a result already carrying the truncation marker was truncated upstream
-// (its tail is gone — for commands the executor already spilled it), so
-// the seam must not spill a partial copy or re-truncate it.
+// TestAppendToolResultSkipsAlreadyTruncated pins the smaller-budget rule:
+// an upstream-truncated result may still exceed the current model's cap
+// (for example after switching to a smaller window). Recap it without
+// writing a new spill file, because the original tail is already gone.
 func TestAppendToolResultSkipsAlreadyTruncated(t *testing.T) {
 	a := newSpillTestAgent(t, "spill-skip-test", 300)
 	marked := strings.Repeat("x", 1000) + "\n… truncated (1000 bytes total)"
 	a.appendToolResult(llm.ToolCall{ID: "call_1", Name: "execute_command"}, marked)
-	if got := a.Messages[0].Content; got != marked {
-		t.Fatalf("already-truncated result was modified: %d vs %d bytes", len(got), len(marked))
+	got := a.Messages[0].Content
+	if len(got) > 300 {
+		t.Fatalf("already-truncated result still exceeds the current cap: %d bytes", len(got))
+	}
+	if !contextmgr.HasTruncationMarker(got) {
+		t.Fatalf("recapped result lost its truncation marker: %q", headStr(got, 200))
 	}
 	// No spill file was created for the partial content.
 	dir := spill.NewStore(a.WorkingDir).Dir("spill-skip-test")
