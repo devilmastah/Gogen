@@ -74,6 +74,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+      - name: Install sidebar test dependency
+        run: make jsdom
       - name: Web and sidebar script checks
         run: |
           node scripts/lint-web.js

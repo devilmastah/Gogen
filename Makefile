@@ -109,8 +109,8 @@ build-nocgo:
 lint-web:
 	./scripts/lint-web.sh
 
-# Sidebar helpers that do not need jsdom. The Linux CI job runs these.
-# The jsdom web suite stays in test-web and is not part of CI.
+# Linux CI provisions jsdom first and must run the chat integration test.
+# Keep the dependency-free helper tests usable on a plain Node checkout.
 test-vscode:
 	node scripts/test_vscode_binary.js
 	node scripts/test_vscode_template.js
@@ -122,6 +122,11 @@ test-vscode:
 	node scripts/test_vscode_pending_sends.js
 	node scripts/test_vscode_code_index_view.js
 	node scripts/test_vscode_scroll_defer.js
+	@if [ -n "$$CI" ] || [ -d tmp/gogen-jsdom/node_modules/jsdom ]; then \
+		node scripts/test_vscode_chats.js; \
+	else \
+		echo "test-vscode: skipping chat integration (run 'make jsdom' first)"; \
+	fi
 
 # Runs the hand-maintained web UI regression tests (scripts/test_*.js):
 # jsdom harnesses that load the REAL index.html + app.js +
@@ -143,12 +148,12 @@ test-web:
 	if [ $$fail -ne 0 ]; then echo "test-web: FAILED"; exit 1; fi; \
 	echo "test-web: all web UI tests passed"
 
-# Provisions the jsdom dependency of test-web inside tmp/ (gitignored, so it
+# Provisions the test-only jsdom dependency inside tmp/ (gitignored, so it
 # stays out of the tree; `make clean` leaves it alone because re-provisioning
 # needs npm + network). Needs npm + node.
 jsdom:
 	mkdir -p tmp/gogen-jsdom
-	cd tmp/gogen-jsdom && npm install jsdom --no-fund --no-audit
+	cd tmp/gogen-jsdom && npm install --save-dev --save-exact jsdom@31.2.0 --ignore-scripts --no-fund --no-audit
 
 # Removes build scratch: $(SCRATCH) (go work dirs, including whatever a
 # SIGKILLed build left behind) and $(TEST_SCRATCH) (per-run test dirs), plus

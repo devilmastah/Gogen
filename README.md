@@ -1487,6 +1487,8 @@ make vet          # go vet ./...
 make staticcheck  # go tool staticcheck ./...
 make build-nocgo  # verify the documented no-tree-sitter build compiles
 make lint-web     # lint the hand-maintained web UI JS (skipped without node)
+make jsdom        # install the test-only DOM dependency in tmp/ (Node 22.22.2+, 24.15+ or 26+)
+make test-vscode  # sidebar helpers + chat integration (local chat test skips without jsdom)
 make test-web     # jsdom regression tests for the web UI (skipped without node)
 ```
 
