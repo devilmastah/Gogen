@@ -495,6 +495,13 @@ is passed.
 
 ### Context management
 
+**Upgrade note:** New projects (including guidelines-only projects) start
+in Auto with Smart Compact enabled, so summaries can run during long tool
+loops. Existing configurations without a mode stay in Manual. A **provisional**
+label on the context meter means the window hasn't been confirmed. When
+the window is unknown GoGen budgets for 16,384 tokens, not the model's
+advertised maximum.
+
 Choose **Context management** in the Context settings in VS Code, the web
 app or `/settings` in the terminal. This controls budgets, independently
 of `context_mode` (how summaries preserve the current task).
@@ -532,6 +539,11 @@ GoGen works with a provisional 16,384 tokens. For recognized self-hosted
 models in Auto or unpinned Custom, a smaller advertised capacity lowers that
 budget. GoGen can check again after inference loads the model. Hover over the
 usage indicator or use `/context` to check the source, usage and reserve.
+At 16,384 tokens, Auto reserves 2,048 tokens, keeps two recent messages
+and limits each inline tool result to 8,192 bytes. The routine compaction
+trigger is 11,059 estimated tokens (80% of the window, rounded down, minus
+the reserve). If detection remains provisional and you know the serving
+window, set `context_limit` in Custom or Manual.
 
 All modes check for reply space before sending, including after tool calls.
 GoGen can shrink history to fit or refuse an oversized request, even with
