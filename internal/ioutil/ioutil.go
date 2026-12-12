@@ -192,7 +192,15 @@ func (w *AtomicWriter) Commit() error {
 		_ = os.Remove(w.tmpName)
 		return err
 	}
-	if err := os.Rename(w.tmpName, w.path); err != nil {
+	// renameFileRetry: on Windows a rename can be refused while a reader has
+	// the target open (Go opens without FILE_SHARE_DELETE), so a second
+	// process — or this process's own poller — reading the store can make the
+	// publish fail with ERROR_ACCESS_DENIED / ERROR_SHARING_VIOLATION even
+	// though the read side already handles the reverse race (ReadFileRetry).
+	// Every store published through this writer inherited that failure: the
+	// automation store logged "record finish: rename …: Access is denied" and
+	// left last_run_status at running, while the run row had already landed.
+	if err := renameFileRetry(w.tmpName, w.path); err != nil {
 		_ = os.Remove(w.tmpName)
 		return err
 	}
