@@ -151,7 +151,8 @@ GOGEN_MODE=global gogen
 
 Prerequisites:
 
-- Go 1.27+
+- Go 1.27.5+ (the patch that carries the Go standard-library security fixes
+  the vulnerability scan checks for)
 - A C compiler for CGO/tree-sitter, e.g. `gcc` on Linux — or build with
   `CGO_ENABLED=0` to skip tree-sitter (see below)
 
