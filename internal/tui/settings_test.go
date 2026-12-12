@@ -2,6 +2,7 @@ package tui
 
 import (
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -377,7 +378,10 @@ func TestSettingsSecretRow(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if info.Mode().Perm() != 0o600 {
+		// 0600 is POSIX-only: Windows reports 0666 for any writable file, so
+		// the key actually landing in the file is pinned on the content above
+		// and the mode only where it means something.
+		if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 			t.Fatalf("file mode = %o, want 600 (it now stores a secret)", info.Mode().Perm())
 		}
 	})

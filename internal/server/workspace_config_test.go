@@ -2,6 +2,7 @@ package server
 
 import (
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -135,7 +136,11 @@ func TestWorkspacePersistConfigSecretPolicy(t *testing.T) {
 		if strings.Contains(body, "sk-from-env") {
 			t.Fatal("a key that only came from the environment was persisted")
 		}
-		if mode == 0o600 {
+		// 0600 is POSIX-only: Windows does not honor POSIX mode bits (Stat
+		// reports 0666 for any writable file), so the mode assertions below
+		// are gated where they are meaningful and the secret policy is pinned
+		// on the file content instead.
+		if runtime.GOOS != "windows" && mode == 0o600 {
 			t.Fatal("a secret-less write must not force 0600")
 		}
 		if projectfile.ConfigFileHasSecrets(projectfile.DefaultSavePath(dir)) {
@@ -152,7 +157,7 @@ func TestWorkspacePersistConfigSecretPolicy(t *testing.T) {
 		if !strings.Contains(body, "sk-forced") {
 			t.Fatal("forced write dropped the provider key")
 		}
-		if mode != 0o600 {
+		if runtime.GOOS != "windows" && mode != 0o600 {
 			t.Fatalf("file mode = %o, want 600", mode)
 		}
 	})
