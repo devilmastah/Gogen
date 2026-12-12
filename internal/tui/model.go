@@ -17,15 +17,21 @@ import (
 // pass — a plain replace, not tab stops).
 const tabWidthCells = 4
 
-// wrapWidth returns the available width for word-wrapping inside the viewport.
+// wrapWidth returns the available width for word-wrapping inside the viewport:
+// the viewport's CONTENT width, i.e. exactly what View() paints (see
+// Viewport.View — the padding is added there, not by lipgloss).
+//
+// It used to floor at 10 cells, so on a terminal narrower than ~14 columns the
+// transcript wrapped at 10 and fitRows then truncated the rows to the real
+// content width — silently clipping the right-hand cells of every long line
+// (a 12-cell terminal painted 8 of every 10 wrapped cells: two characters lost
+// per row). The floor cannot conjure room the viewport does not have; wrapping
+// at the content width keeps every wrapped row paintable and leaves the
+// horizontal-scroll path (xOffset) for deliberate scrolling only.
 func (m *Model) wrapWidth() int {
-	w := m.viewport.Width
-	if w < 10 {
-		w = 10
-	}
-	w -= m.viewport.Style.GetHorizontalFrameSize()
-	if w < 10 {
-		w = 10
+	w := m.viewport.Width - m.viewport.Style.GetHorizontalFrameSize()
+	if w < 1 {
+		w = 1
 	}
 	return w
 }
@@ -72,6 +78,42 @@ func normalizeCR(line string) string {
 	return b.String()
 }
 
+// sanitizeChatControls replaces the runes a frame row must never hold — the
+// C0 controls other than ESC (which starts the SGR styling the renderer
+// writes) and LF (the transcript's own line break), plus DEL and the C1 range,
+// where a terminal may read 0x9B as CSI — with a space. It mirrors singleRow,
+// but keeps newlines: a chat line is multi-line content, and wrapLine splits
+// it into rows AFTER this pass.
+//
+// The transcript already normalizes CR (normalizeCR) and TAB (expanded above),
+// which are the two row-breakers a command's output actually produces. The
+// rest arrive from binary/odd tool output (a NUL from a file dump, a C1 byte
+// from a mis-decoded stream): they are zero-width to the frame's measure but
+// not necessarily to the terminal, so they are the same class of corruption —
+// measured one width, painted another.
+func sanitizeChatControls(s string) string {
+	clean := true
+	for _, r := range s {
+		if r != '\n' && isRowBreakingRune(r) {
+			clean = false
+			break
+		}
+	}
+	if clean {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r != '\n' && isRowBreakingRune(r) {
+			b.WriteByte(' ')
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
 // wrapLine wraps a single chat line ready for display. lipgloss.Wrap does
 // word-wrapping plus hard-wrapping of overlong tokens (URLs, paths, etc.) in
 // one pass, and re-applies any SGR style that is still open onto every
@@ -94,6 +136,11 @@ func (m *Model) wrapLine(line string) []string {
 	// tab-bearing lines were affected (diffs, tool output, pasted code).
 	// Pre-expanding makes the wrap pass see exactly what the render pass sees.
 	line = strings.ReplaceAll(line, "\t", strings.Repeat(" ", tabWidthCells))
+	// Then the remaining row-breaking runes (see sanitizeChatControls): a C1
+	// control in tool output is read as an escape introducer by an 8-bit
+	// terminal, and any control byte the renderer does NOT drop makes the
+	// painted row disagree with the frame's cell model.
+	line = sanitizeChatControls(line)
 	wrapped := wrapCells(line, w)
 	parts := strings.Split(wrapped, "\n")
 	// Strip trailing empty elements caused by a trailing newline.
@@ -416,8 +463,9 @@ func (m *Model) renderMainColumn() string {
 	// Input band: the composer, plus — while a turn (or compaction) runs —
 	// the one-row progress strip ABOVE it (steering: the composer stays
 	// visible and editable while busy; Enter queues, ctrl+c interrupts).
-	// SetSize reserves the strip row out of the textarea's rows, so the
-	// band's total height never changes at turn boundaries. busyStripRows
+	// SetSize budgets the band as composer + strip and takes the strip's
+	// row from the VIEWPORT, so the composer keeps its rows (and its
+	// position) across a turn boundary — the draft never jumps. busyStripRows
 	// is the strip predicate shared with SetSize's budget: on a terminal
 	// too short to hold the strip next to the composer it reports 0 and
 	// the band stays composer-only, so the rendered band can never

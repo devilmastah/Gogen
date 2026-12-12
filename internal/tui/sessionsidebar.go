@@ -779,8 +779,11 @@ func (m *Model) renderSidebar(mainLines int) string {
 	}
 
 	// Pad, then pin the footer to the bottom two rows (above the bottom
-	// border).
-	for len(out) < mainLines-sidebarBorderLines-sidebarFooterLines {
+	// border). The budget is floored at zero: a terminal one row tall has no
+	// inner rows at all, and the negative bound made the truncation below
+	// slice with a negative index (a panic on a 1-row terminal).
+	innerBudget := max(0, mainLines-sidebarBorderLines)
+	for len(out) < innerBudget-sidebarFooterLines {
 		add(dim(""))
 	}
 	add(dim(""))
@@ -790,8 +793,8 @@ func (m *Model) renderSidebar(mainLines int) string {
 		m.sidebarHover = sidebarFooterNone
 	}
 	add(m.renderSidebarFooter(inner))
-	if len(out) > mainLines-sidebarBorderLines {
-		out = out[:mainLines-sidebarBorderLines]
+	if len(out) > innerBudget {
+		out = out[:innerBudget]
 	}
 
 	// Box border: dim normally, highlighted while the mouse is over the
@@ -806,6 +809,11 @@ func (m *Model) renderSidebar(mainLines int) string {
 		out[i] += borderStyle + "│" + ansiReset
 	}
 	top := borderStyle + "┌" + strings.Repeat("─", w-2) + "┐" + ansiReset
+	if mainLines <= 1 {
+		// A one-row terminal cannot hold a box: the top border IS the panel
+		// (and it is exactly the one row the frame budgeted for it).
+		return top
+	}
 	bottom := borderStyle + "└" + strings.Repeat("─", w-2) + "┘" + ansiReset
 	return strings.Join(append(append([]string{top}, out...), bottom), "\n")
 }
@@ -1576,7 +1584,9 @@ func (m *Model) spawnLiveSession(a *agent.Agent) *liveSession {
 
 // openNewLiveSession spawns an additional live session through the shared
 // web lifecycle core and focuses it immediately (the web sidebar's "New"
-// button). Shared by /open and the panel's n key.
+// button). Shared by /open, the panel's n key, and a /new typed while the
+// focused session is busy (handleSubmitKey): spawning never rebinds the
+// streaming agent, so it is the safe mid-turn form of /new.
 func (m *Model) openNewLiveSession(label string) tea.Cmd {
 	if m.workspace == nil {
 		m.appendChatLine(ErrorStyle.Render("Open: no workspace attached (single-session host)."))

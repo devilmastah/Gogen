@@ -16,6 +16,7 @@ import (
 	"gogen/internal/config"
 	"gogen/internal/llm"
 	"gogen/internal/llm/llmtest"
+	"gogen/internal/server"
 	"gogen/internal/steerq"
 )
 
@@ -353,6 +354,334 @@ func TestSubmitQueuesWhileBusy(t *testing.T) {
 	}
 }
 
+// TestSubmitNewSpawnsWhileBusy pins the mid-turn /new contract: it must not
+// be refused with the busy-command hint. The streaming session cannot be
+// rebound in place (cmdSession's /new resets Messages on the agent the turn
+// goroutine is still appending to — see rebindBlockReason), so the typed
+// command takes the same spawn path as /open and the panel's n: a fresh live
+// session is created and focused, and the busy one keeps its turn running in
+// the background (still listed in the sessions panel, so switching back is a
+// sidebar click or /switch away).
+func TestSubmitNewSpawnsWhileBusy(t *testing.T) {
+	m := newSidebarFullModel(t)
+	m.keys = DefaultKeyMap
+	m.workspace = server.NewWorkspaceForHost(m.agent, nil)
+	busy := m.lives.Active()
+	busy.streaming = true
+	m.streaming = true
+	m.textarea.SetValue("/new")
+
+	model, _, ok := m.handleSubmitKey(keyPress("enter"))
+	m2 := model.(*Model)
+	if !ok {
+		t.Fatal("enter must be consumed")
+	}
+	if len(m2.lives.sessions) != 2 {
+		t.Fatalf("live sessions = %d, want 2 (spawn, not an in-place rebind)", len(m2.lives.sessions))
+	}
+	if m2.lives.Active() == busy {
+		t.Fatal("focus must move to the spawned session")
+	}
+	if !busy.streaming {
+		t.Fatal("the busy session's turn must keep running in the background")
+	}
+	if busy.agent.SessionID != "cur" {
+		t.Fatalf("busy agent was rebound: %q", busy.agent.SessionID)
+	}
+	if m2.agent == busy.agent {
+		t.Fatal("the focused agent must be the spawned one, not the rebound busy agent")
+	}
+	if m2.streaming || m2.compacting {
+		t.Fatal("the fresh session is idle — the focused mirrors must unlock")
+	}
+	if m2.textarea.Value() != "" {
+		t.Fatalf("composer not cleared: %q", m2.textarea.Value())
+	}
+	var opened, switchedBack bool
+	for _, l := range m2.chatLines {
+		plain := stripANSI(l)
+		if strings.Contains(plain, "Opened live session") {
+			opened = true
+		}
+		if strings.Contains(plain, "Switch back with /switch or the sessions panel") {
+			switchedBack = true
+		}
+	}
+	if !opened || !switchedBack {
+		t.Fatalf("new transcript missing the open/switch-back lines:\n%s", strings.Join(m2.chatLines, "\n"))
+	}
+	// Switching back re-focuses the busy slot (safe mid-turn: it joins the
+	// running turn instead of rebinding).
+	idx := m2.lives.indexOf(busy)
+	if cmd := m2.switchToLive(idx); cmd != nil {
+		_ = cmd() // off-thread refresh executors are irrelevant here
+	}
+	if m2.lives.Active() != busy || !m2.streaming {
+		t.Fatal("switching back must refocus the busy session and restore the busy mirror")
+	}
+}
+
+// TestSubmitNewRefusedWhileBusyWithoutWorkspace pins the single-session
+// fallback: with no workspace there is no way to spawn a live session, so
+// /new keeps the busy refusal instead of rebinding the streaming agent.
+func TestSubmitNewRefusedWhileBusyWithoutWorkspace(t *testing.T) {
+	m := newQueueTestModel()
+	orig := m.agent
+	m.streaming = true
+	m.textarea.SetValue("/new")
+
+	model, _, ok := m.handleSubmitKey(keyPress("enter"))
+	m2 := model.(*Model)
+	if !ok {
+		t.Fatal("enter must be consumed")
+	}
+	if len(m2.lives.sessions) != 1 {
+		t.Fatalf("live sessions = %d, want 1 (nothing to spawn through)", len(m2.lives.sessions))
+	}
+	if m2.agent != orig {
+		t.Fatal("agent must not be rebound")
+	}
+	if !strings.Contains(m2.statusMsg, "Busy — commands wait for the idle state") {
+		t.Fatalf("statusMsg = %q, want the busy-command hint", m2.statusMsg)
+	}
+}
+
+// TestSubmitChatStartingWithNewStillQueues pins the exact-match rule on the
+// busy /new intercept: "new approach?" is chat (agent.IsCommandInput already
+// classifies it as steerable), so it must queue as steering rather than open
+// a session the user did not ask for.
+func TestSubmitChatStartingWithNewStillQueues(t *testing.T) {
+	m := newSidebarFullModel(t)
+	m.keys = DefaultKeyMap
+	m.workspace = server.NewWorkspaceForHost(m.agent, nil)
+	m.lives.Active().streaming = true
+	m.streaming = true
+	m.textarea.SetValue("new approach?")
+
+	model, _, ok := m.handleSubmitKey(keyPress("enter"))
+	m2 := model.(*Model)
+	if !ok {
+		t.Fatal("enter must be consumed")
+	}
+	if len(m2.lives.sessions) != 1 {
+		t.Fatalf("live sessions = %d, want 1 (chat must not spawn a session)", len(m2.lives.sessions))
+	}
+	if q := m2.focusedSession().steerQ.Items(); len(q) != 1 || q[0].Text != "new approach?" {
+		t.Fatalf("queue = %v, want the text queued as steering", q)
+	}
+}
+
+// chatHas reports whether any rendered transcript line contains needle.
+func chatHas(m *Model, needle string) bool {
+	for _, l := range m.chatLines {
+		if strings.Contains(stripANSI(l), needle) {
+			return true
+		}
+	}
+	return false
+}
+
+// savedHas reports whether the saved-session cache holds id (refreshed
+// synchronously first — requestSavedSessions is an off-thread command the
+// tests never execute).
+func savedHas(t *testing.T, m *Model, id string) bool {
+	t.Helper()
+	m.refreshSavedSessions()
+	for _, si := range m.savedCache {
+		if si.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// TestSubmitSwitchWhileBusy pins typed session switching mid-turn (web
+// parity: the other pane stays focusable while one streams). /switch only
+// flips focus (switchToLive), so it runs instead of hitting the busy-command
+// refusal, and the busy session keeps its turn in the background; switching
+// back joins the running turn and restores the busy mirror.
+func TestSubmitSwitchWhileBusy(t *testing.T) {
+	m := newSidebarFullModel(t)
+	m.keys = DefaultKeyMap
+	busy := m.lives.Active()
+	other := m.lives.Add(newSwitchTestAgent(t), "other")
+	busy.streaming = true
+	m.streaming = true
+	m.textarea.SetValue("/switch 2")
+
+	model, _, ok := m.handleSubmitKey(keyPress("enter"))
+	m2 := model.(*Model)
+	if !ok {
+		t.Fatal("enter must be consumed")
+	}
+	if m2.lives.Active() != other {
+		t.Fatal("focus must move to the other live session")
+	}
+	if m2.agent != other.agent {
+		t.Fatal("focused agent must be the switched-to session")
+	}
+	if !busy.streaming {
+		t.Fatal("the busy session's turn must keep running in the background")
+	}
+	if m2.streaming {
+		t.Fatal("the idle target's mirror must unlock the composer")
+	}
+	if m2.textarea.Value() != "" {
+		t.Fatalf("composer not cleared: %q", m2.textarea.Value())
+	}
+	if !chatHas(m2, "Switched to session") {
+		t.Fatalf("switch not announced:\n%s", strings.Join(m2.chatLines, "\n"))
+	}
+
+	// Switching back re-focuses the busy slot (join, not rebind) and restores
+	// the busy mirror.
+	m2.textarea.SetValue("/switch 1")
+	model, _, ok = m2.handleSubmitKey(keyPress("enter"))
+	m3 := model.(*Model)
+	if !ok {
+		t.Fatal("enter must be consumed")
+	}
+	if m3.lives.Active() != busy || m3.agent != busy.agent {
+		t.Fatal("switch back must refocus the busy session")
+	}
+	if !m3.streaming {
+		t.Fatal("joining the busy session must lock the composer mirror again")
+	}
+}
+
+// TestSubmitResumeLiveWhileBusy pins "resume <id>" mid-turn when the target is
+// already hosted: resumeSavedRow FOCUSES that slot (switchToLive) instead of
+// spawning a second agent for the same SessionID, and the busy session keeps
+// streaming in the background.
+func TestSubmitResumeLiveWhileBusy(t *testing.T) {
+	m := newSidebarFullModel(t)
+	m.keys = DefaultKeyMap
+	busy := m.lives.Active()
+	bg := m.lives.Add(newSwitchTestAgent(t), "bg")
+	bg.agent.SessionID = "abc"
+	busy.streaming = true
+	m.streaming = true
+	m.textarea.SetValue("resume abc")
+
+	model, _, ok := m.handleSubmitKey(keyPress("enter"))
+	m2 := model.(*Model)
+	if !ok {
+		t.Fatal("enter must be consumed")
+	}
+	if len(m2.lives.sessions) != 2 {
+		t.Fatalf("live sessions = %d, want 2 (focus the live slot, do not respawn)", len(m2.lives.sessions))
+	}
+	if m2.lives.Active() != bg {
+		t.Fatal("resume of a live session must focus its slot")
+	}
+	if !busy.streaming || busy.agent.SessionID != "cur" {
+		t.Fatal("the busy session must keep its turn and its agent")
+	}
+	if m2.streaming {
+		t.Fatal("the idle target's mirror must unlock the composer")
+	}
+}
+
+// TestSubmitResumeSavedSpawnsWhileBusy pins "resume <id>" mid-turn when the
+// target is only saved: the snapshot is loaded into a NEW live agent through
+// the workspace factory (web openSessionPane parity), the focused agent is
+// never rebound, and the busy session keeps streaming.
+func TestSubmitResumeSavedSpawnsWhileBusy(t *testing.T) {
+	m := newSidebarFullModel(t)
+	m.keys = DefaultKeyMap
+	m.workspace = server.NewWorkspaceForHost(m.agent, nil)
+	if err := m.agent.SessionStore.Save("saved1", agent.SessionSnapshot{
+		WorkingDir: m.agent.WorkingDir,
+		Messages:   []llm.Message{{Role: "user", Content: "hello saved"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	busy := m.lives.Active()
+	busy.streaming = true
+	m.streaming = true
+	m.textarea.SetValue("resume saved1")
+
+	model, _, ok := m.handleSubmitKey(keyPress("enter"))
+	m2 := model.(*Model)
+	if !ok {
+		t.Fatal("enter must be consumed")
+	}
+	if len(m2.lives.sessions) != 2 {
+		t.Fatalf("live sessions = %d, want 2 (spawn the saved session)", len(m2.lives.sessions))
+	}
+	if m2.lives.Active() == busy || m2.lives.Active().agent.SessionID != "saved1" {
+		t.Fatal("focus must move to the spawned session")
+	}
+	if !busy.streaming || busy.agent.SessionID != "cur" {
+		t.Fatal("the busy session must keep its turn and its agent")
+	}
+	if m2.streaming {
+		t.Fatal("the spawned session is idle — the composer mirror must unlock")
+	}
+}
+
+// TestSubmitResumeDeleteWhileBusy pins the one resume-family exception: a
+// delete of the CURRENT session replaces it on the same agent (a rebind — the
+// /new hazard), so it stays behind the busy refusal; deleting a NON-current
+// session touches no live agent and runs mid-turn.
+func TestSubmitResumeDeleteWhileBusy(t *testing.T) {
+	newBusy := func(t *testing.T) *Model {
+		t.Helper()
+		m := newSidebarFullModel(t)
+		m.keys = DefaultKeyMap
+		for _, id := range []string{"abc", "cur"} {
+			if err := m.agent.SessionStore.Save(id, agent.SessionSnapshot{
+				WorkingDir: m.agent.WorkingDir,
+				Messages:   []llm.Message{{Role: "user", Content: "hello " + id}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		m.refreshSavedSessions()
+		m.lives.Active().streaming = true
+		m.streaming = true
+		return m
+	}
+
+	t.Run("current delete refused", func(t *testing.T) {
+		m := newBusy(t)
+		m.textarea.SetValue("resume del cur")
+		model, _, ok := m.handleSubmitKey(keyPress("enter"))
+		m2 := model.(*Model)
+		if !ok {
+			t.Fatal("enter must be consumed")
+		}
+		if m2.agent.SessionID != "cur" {
+			t.Fatalf("agent must not rebind: %q", m2.agent.SessionID)
+		}
+		if !strings.Contains(m2.statusMsg, "Busy — commands wait for the idle state") {
+			t.Fatalf("statusMsg = %q, want the busy-command hint", m2.statusMsg)
+		}
+		if !savedHas(t, m2, "cur") {
+			t.Fatal("the current session's file must survive the refused delete")
+		}
+	})
+
+	t.Run("non-current delete runs", func(t *testing.T) {
+		m := newBusy(t)
+		m.textarea.SetValue("resume del abc")
+		model, _, ok := m.handleSubmitKey(keyPress("enter"))
+		m2 := model.(*Model)
+		if !ok {
+			t.Fatal("enter must be consumed")
+		}
+		if savedHas(t, m2, "abc") {
+			t.Fatal("a non-current delete must run mid-turn")
+		}
+		if m2.agent.SessionID != "cur" || !m2.lives.Active().streaming {
+			t.Fatal("the focused agent and its running turn must be untouched")
+		}
+		if strings.Contains(m2.statusMsg, "Busy") {
+			t.Fatalf("statusMsg = %q, want no busy refusal", m2.statusMsg)
+		}
+	})
+}
+
 // TestSubmitQueuesWhileCancelledTurnUnwinds pins the cancel → immediate
 // resend race: handleCancelKey clears the mirror (m.streaming) at once so the
 // UI cannot stick on a dead stream, but the cancelled turn's goroutine keeps
@@ -591,6 +920,120 @@ func TestQueueSendNow(t *testing.T) {
 	}
 }
 
+// TestEmptyEnterSendsQueuedNow pins Enter on an EMPTY composer as the quick
+// send now (the web's queued-bubble button): with user text waiting in the
+// queue it asks the running turn to stop at its next round boundary, the queue
+// it delivers stays untouched, and a compaction — which has no round to stop at
+// — reports that instead. With nothing of the user's queued, Enter stays the
+// no-op it has always been, and a typed draft still QUEUES: the shortcut must
+// never steal a submit.
+func TestEmptyEnterSendsQueuedNow(t *testing.T) {
+	// emptySubmit drives one Enter on an empty composer against a turn that is
+	// really running, and returns the model plus the running agent.
+	emptySubmit := func(t *testing.T, items ...steerq.Item) (*Model, *agent.Agent, func()) {
+		t.Helper()
+		running, finish := startRunningTurn(t)
+		m := newQueueTestModelFor(running)
+		s := m.focusedSession()
+		s.steerQ = testQueue(items...)
+		s.streaming = true
+		m.streaming = true
+		model, cmd, ok := m.handleSubmitKey(keyPress("enter"))
+		if !ok {
+			t.Fatal("enter must be consumed")
+		}
+		if cmd != nil {
+			t.Fatal("send now starts no command (the running turn yields)")
+		}
+		return model.(*Model), running, finish
+	}
+
+	t.Run("a queued user message arms the yield", func(t *testing.T) {
+		m, running, finish := emptySubmit(t, userItem("u1", "first queued message"))
+		defer finish()
+		if m.statusMsg != steerq.SendNowRecorded.Message() {
+			t.Fatalf("status = %q, want %q", m.statusMsg, steerq.SendNowRecorded.Message())
+		}
+		if !running.YieldRequested(running.TurnGeneration()) {
+			t.Fatal("the running turn was not asked to yield")
+		}
+		// Send now delivers the queue; it never drops queued text (a hard
+		// cancel does that).
+		if q := m.focusedSession().steerQ.Items(); len(q) != 1 || q[0].Text != "first queued message" {
+			t.Fatalf("queue = %v, want the queued message kept", q)
+		}
+	})
+
+	t.Run("a delivery alone does not", func(t *testing.T) {
+		m, running, finish := emptySubmit(t, notice("s1", "job done"))
+		defer finish()
+		if m.statusMsg != "" {
+			t.Fatalf("status = %q, want none (nothing of the user's to send)", m.statusMsg)
+		}
+		if running.YieldRequested(running.TurnGeneration()) {
+			t.Fatal("a machine delivery must not stop the running turn")
+		}
+		if q := m.focusedSession().steerQ.Items(); len(q) != 1 {
+			t.Fatalf("queue = %v, want the delivery kept", q)
+		}
+	})
+
+	t.Run("nothing queued is a no-op", func(t *testing.T) {
+		m, running, finish := emptySubmit(t)
+		defer finish()
+		if m.statusMsg != "" {
+			t.Fatalf("status = %q, want none", m.statusMsg)
+		}
+		if running.YieldRequested(running.TurnGeneration()) {
+			t.Fatal("nothing queued: the turn must not be asked to yield")
+		}
+	})
+
+	t.Run("during a compaction", func(t *testing.T) {
+		idle := agent.NewAgent(llmtest.NewMockProvider(), agent.NewExecutor(t.TempDir()), nil)
+		m := newQueueTestModelFor(idle)
+		s := m.focusedSession()
+		s.steerQ = testQueue(userItem("u1", "first queued message"))
+		s.compacting = true
+		m.compacting = true
+		model, _, ok := m.handleSubmitKey(keyPress("enter"))
+		if !ok {
+			t.Fatal("enter must be consumed")
+		}
+		if got := model.(*Model).statusMsg; got != steerq.SendNowNoModelCall.Message() {
+			t.Fatalf("status = %q, want %q", got, steerq.SendNowNoModelCall.Message())
+		}
+	})
+
+	t.Run("a typed draft still queues", func(t *testing.T) {
+		running, finish := startRunningTurn(t)
+		defer finish()
+		m := newQueueTestModelFor(running)
+		s := m.focusedSession()
+		s.streaming = true
+		m.streaming = true
+		m.textarea.SetValue("write the tests")
+
+		model, _, ok := m.handleSubmitKey(keyPress("enter"))
+		m2 := model.(*Model)
+		if !ok {
+			t.Fatal("enter must be consumed")
+		}
+		if q := s.steerQ.Items(); len(q) != 1 || q[0].Text != "write the tests" {
+			t.Fatalf("queue = %v, want the typed draft queued", q)
+		}
+		if m2.statusMsg != fmt.Sprintf("Queued (%d) — runs after the current turn", 1) {
+			t.Fatalf("status = %q, want the queue confirmation", m2.statusMsg)
+		}
+		if running.YieldRequested(running.TurnGeneration()) {
+			t.Fatal("a typed draft must queue, not force a yield")
+		}
+		if v := m2.textarea.Value(); v != "" {
+			t.Fatalf("composer = %q, want it cleared", v)
+		}
+	})
+}
+
 // TestQueueModalCursorClampsAfterShrink pins the stale-cursor guard: the
 // queue can shrink while the modal is open — a drain pops the head at every
 // turn boundary (the modal opens while a turn runs) and an interrupt clears
@@ -666,6 +1109,26 @@ func TestQueuedSuffixRenders(t *testing.T) {
 	got = m.renderCompactingInput()
 	if !strings.Contains(got, "· 2 queued") {
 		t.Fatalf("compacting strip missing queue count: %q", got)
+	}
+	// A compaction has no round to stop at, so it does not advertise the
+	// empty-composer send now (Enter reports SendNowNoModelCall there).
+	if strings.Contains(got, "enter = send now") {
+		t.Fatalf("compacting strip must not hint at send now: %q", got)
+	}
+
+	// While a MODEL TURN runs and user text waits, the strip names the
+	// shortcut (Enter on the empty composer, see
+	// TestEmptyEnterSendsQueuedNow).
+	m.progressPhase = progressActive
+	s.streaming = true
+	if got := m.renderProgressInput(); !strings.Contains(got, "enter = send now") {
+		t.Fatalf("progress strip missing the send-now hint: %q", got)
+	}
+	// The hint is about the USER's text: deliveries alone queue on their own
+	// schedule and are not what Enter sends, so no hint.
+	s.steerQ = testQueue(notice("s1", "job done"))
+	if got := m.renderProgressInput(); strings.Contains(got, "enter = send now") {
+		t.Fatalf("a delivery-only queue must not hint at send now: %q", got)
 	}
 
 	// The suffix reads the focused session's queue: empty → no suffix.

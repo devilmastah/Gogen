@@ -35,6 +35,8 @@ func (m *Model) renderModal() string {
 		return m.renderConfirmModal()
 	case ModalQueue:
 		return m.renderQueueModal()
+	case ModalSettings:
+		return m.renderSettingsModal()
 	}
 	return ""
 }
@@ -60,8 +62,25 @@ func (m *Model) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.handleConfirmKey(msg)
 	case ModalQueue:
 		return m.handleQueueKey(msg)
+	case ModalSettings:
+		return m.handleSettingsKey(msg)
 	}
 	return m, nil
+}
+
+// handleModalMouse dispatches pointer events to the modal that owns them.
+// Only modals with pointer interactions appear here; every other modal keeps
+// the blanket "no pointer actions under an overlay" rule in handleMouseMsg.
+// The handler must return false for events it does not consume (releases,
+// drag-motion), so selection finalization and the wheel lock keep working.
+func (m *Model) handleModalMouse(ev mouseEvent) bool {
+	switch m.modal {
+	case ModalModels:
+		return m.handleModelsModalMouse(ev)
+	case ModalSettings:
+		return m.handleSettingsMouse(ev)
+	}
+	return false
 }
 
 // renderConfirmModal renders the generic yes/no confirmation (sidebar
@@ -604,6 +623,59 @@ type styleLine struct {
 	preStyled bool // if true, text already contains ANSI; don't add prefix
 }
 
+// splitModalRows flattens every styleLine to the PHYSICAL box rows it
+// occupies: a row whose text carries an embedded newline becomes one row per
+// line, and any remaining row-breaking rune (CR, TAB, DEL/C1 — see
+// isRowBreakingRune) is replaced with a space by singleRow.
+//
+// The bordered box draws exactly one "│ … │" row per styleLine, so a row that
+// rendered two terminal lines used to spill its second line OUTSIDE the box
+// (no border, no padding, wrong column) and made every following row land one
+// row lower than the layout thought. clampModalRows also counts styleLines,
+// not painted rows, so the box could come out taller than the terminal and
+// lose its footer to the overlay's height clamp. The row text is outside
+// input: a session label (a rename may keep a newline), a subagent report, a
+// queued message, an approval command/reason, a settings value or status
+// line — all of them reach a styleLine verbatim.
+//
+// Splitting (rather than flattening to one line) keeps multi-line content
+// readable: a report keeps its line breaks inside the box. It must run BEFORE
+// clampModalRows so the height budget counts painted rows.
+//
+// The modals with pointer hit-testing (models picker, settings panel) map
+// content-row indices to actions, so their builders keep rows single-line at
+// the source; a split there would shift the rows below it off their hit
+// targets. This is the last line of defence for the VISUAL break, not a
+// licence for them to emit multi-line rows.
+func splitModalRows(rows []styleLine) []styleLine {
+	split := false
+	for _, r := range rows {
+		if strings.IndexByte(r.text, '\n') >= 0 || hasRowBreakingRune(r.text) {
+			split = true
+			break
+		}
+	}
+	if !split {
+		return rows
+	}
+	out := make([]styleLine, 0, len(rows)+4)
+	for _, r := range rows {
+		parts := strings.Split(r.text, "\n")
+		// A trailing newline is the line's own terminator, not a blank row.
+		for len(parts) > 1 && parts[len(parts)-1] == "" {
+			parts = parts[:len(parts)-1]
+		}
+		for _, p := range parts {
+			out = append(out, styleLine{
+				text:      singleRow(p),
+				highlight: r.highlight,
+				preStyled: r.preStyled,
+			})
+		}
+	}
+	return out
+}
+
 // renderBorderedModal draws a plain border box around styled text lines,
 // sized to the longest row. See renderBorderedModalWidth for the
 // preferred-width variant and the shared clamping contract.
@@ -636,6 +708,9 @@ const modelsModalInnerWidth = 58
 // row count. Models built without SetSize (width/height zero — tests)
 // keep the unclamped layout.
 func (m *Model) renderBorderedModalWidth(rows []styleLine, minInner int) string {
+	// One styleLine = one painted box row (see splitModalRows): sanitize
+	// BEFORE the height clamp, which budgets rows that are actually painted.
+	rows = splitModalRows(rows)
 	rows = m.clampModalRows(rows)
 
 	// Compute max visible width of plain text (strip ANSI for measurement).
@@ -1084,7 +1159,10 @@ func (m *Model) modelsModalInner() int {
 // buildModelRows styles and emits. Shared with modelsModalInner so the
 // measured width always matches what is rendered.
 func modelEntryText(i int, mdl llm.ModelInfo) string {
-	line := fmt.Sprintf("  %2d. %s", i+1, mdl.ID)
+	// singleRow: the entry renders as ONE box row (see splitModalRows) and the
+	// rows are hit-tested by index, so a model id from a provider profile must
+	// never carry a line break into the box.
+	line := fmt.Sprintf("  %2d. %s", i+1, singleRow(mdl.ID))
 	if mdl.ContextLimit > 0 {
 		line += fmt.Sprintf("  (context: %d tokens)", mdl.ContextLimit)
 	}
@@ -1116,7 +1194,7 @@ func buildModelRows(list []llm.ModelInfo, start, end, cursor int) ([]styleLine, 
 		mdl := list[i]
 		if prov := modelProviderName(mdl); prov != lastProvider {
 			rows = append(rows, styleLine{
-				text:      "  " + ansiCyanOn + prov + ansiReset,
+				text:      "  " + ansiCyanOn + singleRow(prov) + ansiReset,
 				preStyled: true,
 			})
 			lastProvider = prov
@@ -1211,7 +1289,7 @@ func (m *Model) renderHelpModal() string {
 		binds [][]string
 	}{
 		{"Commands", [][]string{
-			{"enter", "Submit input (queues while busy)"},
+			{"enter", "Submit input (queues while busy; empty = send queue now)"},
 			{"ctrl+c", "Cancel turn / Quit"},
 			{"ctrl+q", "Queued messages (cancel/remove)"},
 			{"ctrl+\\", "Force quit"},
@@ -1257,6 +1335,7 @@ func (m *Model) renderHelpModal() string {
 			{"/contextmode", "Context mode: default or deep_dive"},
 			{"/queue", "Queued messages (send now, per-item cancel)"},
 			{"/verbose", "Toggle verbose output"},
+			{"/settings", "Live settings panel"},
 			{"/save-config", "Write config to .gogen/"},
 			{"/reindex", "Rebuild the code index"},
 			{"dir <path>", "Change working dir"},
@@ -1276,7 +1355,9 @@ func (m *Model) renderHelpModal() string {
 		}},
 		{"Text Selection", [][]string{
 			{"click+drag", "Select text in viewport"},
-			{"ctrl+shift+c", "Copy selection"},
+			{"click input band", "Focus input, place caret"},
+			{"drag in input", "Select draft text"},
+			{"ctrl+shift+c", "Copy selection (input first)"},
 			{"right click", "Cancel selection"},
 			{"esc", "Dismiss modal / focus viewport"},
 		}},

@@ -156,12 +156,15 @@ func TestSetSizeFrameNeverExceedsShortTerminal(t *testing.T) {
 }
 
 // TestSetSizeBusyBandFrameNeverExceedsTerminal pins the steering band's
-// layout contract: while a turn (or compaction) runs, the progress strip
-// renders inside the input band and the composer gives it a row, so the
-// frame height is IDENTICAL busy and idle — and never exceeds the terminal
-// (the inline renderer would scroll and desync the cell diff). The pre-fix
-// bug budgeted the viewport from the textarea height, handing the strip's
-// row back to the viewport: every busy frame was terminal+1 lines.
+// layout contract: while a turn (or compaction) runs, the progress strip adds
+// a row to the input band and the TRANSCRIPT gives it back, so the frame
+// height is IDENTICAL busy and idle — and never exceeds the terminal (the
+// inline renderer would scroll and desync the cell diff). The pre-fix bug
+// budgeted the viewport from the textarea height, handing the strip's row back
+// to the viewport: every busy frame was terminal+1 lines. (Taking the row out
+// of the composer instead — the other way to keep the frame exact — was the
+// "input bar jumps at every turn boundary" report: see
+// TestComposerKeepsItsRowsAtTurnBoundaries.)
 func TestSetSizeBusyBandFrameNeverExceedsTerminal(t *testing.T) {
 	for _, h := range []int{24, 20, 10, 9, 8, 7, 6, 5, 4} {
 		t.Run(fmt.Sprintf("%d rows", h), func(t *testing.T) {
@@ -243,5 +246,40 @@ func TestSubagentsModalSummaryRuneSafe(t *testing.T) {
 	}
 	if !strings.Contains(out, "…") {
 		t.Fatal("truncated summary missing ellipsis marker")
+	}
+}
+
+// TestNarrowTerminalTranscribesWithoutClipping pins wrapWidth to the
+// viewport's CONTENT width on a narrow terminal. It used to floor at 10 cells:
+// below ~14 columns the transcript wrapped at 10 while the viewport could only
+// paint its content width (a 12-cell terminal painted 8 cells per row), and
+// fitRows' truncation silently dropped the right-hand cells of every long
+// line — two characters lost per row on a 12-column terminal.
+func TestNarrowTerminalTranscribesWithoutClipping(t *testing.T) {
+	const text = "abcdefghijklmnopqrstuvwxyz0123456789"
+	for width := 5; width <= 20; width++ {
+		t.Run(fmt.Sprintf("width %d", width), func(t *testing.T) {
+			m := dragModel(t)
+			m.sidebarVisible = false
+			m.SetSize(width, 12)
+			m.chatLines = []string{text}
+			m.setViewportContent()
+
+			want := m.viewport.Width - m.viewport.Style.GetHorizontalFrameSize()
+			if got := m.wrapWidth(); got != want {
+				t.Fatalf("wrapWidth = %d, want the viewport content width %d", got, want)
+			}
+			// No horizontal scroll and no clipping: the wrapped rows hold
+			// every character of the line.
+			if joined := strings.Join(m.viewport.Lines(), ""); joined != text {
+				t.Fatalf("transcript lost text: %q", joined)
+			}
+			// And the painted frame keeps the shape.
+			for i, row := range strings.Split(m.View().Content, "\n") {
+				if got := cellWidth(row); got > m.width {
+					t.Fatalf("row %d is %d cells, want <= %d", i, got, m.width)
+				}
+			}
+		})
 	}
 }

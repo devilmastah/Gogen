@@ -929,8 +929,26 @@ function setModel(label, model) {
   refreshSend();
 }
 
+// scroll-defer:begin
+// scheduleScroll coalesces the scroll-to-bottom write. Called for every
+// appended message and every token frame, a naive scrollTop assignment
+// forces the browser to lay out the whole log on every call — the
+// browser already pays one layout pass per frame, so defer the write to
+// one setTimeout per frame and let the browser batch it.
+let scrollScheduled = false;
+function scheduleScroll() {
+  if (scrollScheduled) return;
+  scrollScheduled = true;
+  setTimeout(() => {
+    scrollScheduled = false;
+    log.scrollTop = log.scrollHeight;
+  }, 0);
+}
+// scroll-defer:end
+
 function fitInput() {
-  input.style.height = "0px";
+  // Read the intrinsic content height directly; resetting height to 0px
+  // first would force an extra synchronous layout pass per keystroke.
   input.style.height = Math.min(Math.max(input.scrollHeight, 52), 140) + "px";
 }
 
@@ -939,7 +957,7 @@ function add(className, text) {
   el.className = "msg " + className;
   el.textContent = text;
   log.appendChild(el);
-  log.scrollTop = log.scrollHeight;
+  scheduleScroll();
   return el;
 }
 
@@ -958,7 +976,7 @@ function addTool(name) {
   body.className = "tool-body";
   el.append(head, body);
   log.appendChild(el);
-  log.scrollTop = log.scrollHeight;
+  scheduleScroll();
   refreshToolToggle();
   return el;
 }
@@ -971,7 +989,7 @@ function setToolResult(el, text, success) {
     if (head && !head.textContent.endsWith(" failed")) head.textContent += " failed";
   }
   if (body) body.textContent = clipTool(text);
-  log.scrollTop = log.scrollHeight;
+  scheduleScroll();
 }
 
 function refreshToolToggle() {
@@ -1210,7 +1228,7 @@ window.addEventListener("message", (event) => {
       box.thinking = add("thinking", "");
     }
     box.thinking.textContent += msg.text;
-    log.scrollTop = log.scrollHeight;
+    scheduleScroll();
     return;
   }
   if (msg.type === "token") {
@@ -1221,7 +1239,7 @@ window.addEventListener("message", (event) => {
       box.answer = add("assistant", "");
     }
     box.answer.textContent += msg.text;
-    log.scrollTop = log.scrollHeight;
+    scheduleScroll();
     return;
   }
   if (msg.type === "codeIndex") {

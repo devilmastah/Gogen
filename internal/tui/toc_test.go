@@ -257,3 +257,61 @@ func TestTocKeyboardJump(t *testing.T) {
 		t.Fatal("no anchors: must report false")
 	}
 }
+
+// TestTocTooltipSanitizesPromptText pins the tooltip's row contract: the
+// prompt text is raw input, and a TAB (expanded by the terminal to its own tab
+// stop, measured by the box as one cell) or a CR (sends the pen back over the
+// row) made the box row paint wider than its border — the terminal soft-wraps
+// it and every row below shifts, the inline renderer's cell diff desyncs.
+// Tabs are expanded and the other row-breaking runes neutralized; the prompt's
+// own line breaks still become box rows.
+func TestTocTooltipSanitizesPromptText(t *testing.T) {
+	for _, prompt := range []string{
+		"fix this\tcode please",
+		"cr\rreturn in a prompt",
+		"c1\u009bbyte in a prompt",
+		"multi\nline prompt",
+	} {
+		t.Run(prompt, func(t *testing.T) {
+			m := dragModel(t)
+			m.sidebarVisible = false
+			m.SetSize(90, 24)
+			m.chatLines = []string{UserStyle.Render(userLabel) + " " + prompt}
+			m.setViewportContent()
+			if len(m.tocAnchors) != 1 {
+				t.Fatalf("anchors = %d, want 1", len(m.tocAnchors))
+			}
+			m.tocHover = true
+			m.tocPreview = 0
+
+			frame := m.View().Content
+			for i, row := range strings.Split(frame, "\n") {
+				for _, r := range row {
+					if r != '\n' && isRowBreakingRune(r) {
+						t.Fatalf("row %d holds a row-breaking rune %q: %q", i, r, row)
+					}
+				}
+				if got := cellWidth(row); got > m.width {
+					t.Fatalf("row %d is %d cells, want <= %d: %q", i, got, m.width, row)
+				}
+			}
+			if plain := stripANSI(frame); !strings.Contains(plain, "Prompt 1") {
+				t.Fatalf("tooltip missing:\n%s", plain)
+			}
+		})
+	}
+
+	t.Run("multi-line prompt keeps its lines", func(t *testing.T) {
+		m := dragModel(t)
+		m.sidebarVisible = false
+		m.SetSize(90, 24)
+		m.chatLines = []string{UserStyle.Render(userLabel) + " first line\nsecond line"}
+		m.setViewportContent()
+		m.tocHover = true
+		m.tocPreview = 0
+		plain := stripANSI(m.View().Content)
+		if !strings.Contains(plain, "first line") || !strings.Contains(plain, "second line") {
+			t.Fatalf("prompt lines were flattened away:\n%s", plain)
+		}
+	})
+}

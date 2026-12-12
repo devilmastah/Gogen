@@ -204,6 +204,30 @@ func TestFrameRowsExactAtEveryHeight(t *testing.T) {
 	}
 }
 
+// TestSidebarFitsOneRowTerminal is the sidebar's degenerate case: a terminal
+// one row tall cannot hold a box, and the panel used to truncate its row slice
+// with a NEGATIVE index (mainLines-borderLines == -1) — a panic that killed the
+// program on the first render after such a resize. The panel must render
+// exactly the one row the frame budgeted for it.
+func TestSidebarFitsOneRowTerminal(t *testing.T) {
+	for h := 1; h <= 3; h++ {
+		t.Run(fmt.Sprintf("%d rows", h), func(t *testing.T) {
+			m := dragModel(t)
+			m.sidebarVisible = true
+			m.sidebarWidth = defaultSidebarWidth
+			m.SetSize(100, h)
+			if m.sidebarOffsetX() == 0 {
+				t.Skipf("panel auto-hidden at %d rows", h)
+			}
+			panel := m.renderSidebar(h)
+			if rows := strings.Count(panel, "\n") + 1; rows != h {
+				t.Fatalf("panel rendered %d rows for a %d-row frame", rows, h)
+			}
+			checkFrameRows(t, m, "tiny terminal + sidebar")
+		})
+	}
+}
+
 // TestShowDividerDropsOnTinyTerminal pins the divider's degenerate case: it is
 // the row the layout gives up when the terminal cannot hold viewport, divider,
 // input band and status bar.
@@ -215,4 +239,49 @@ func TestShowDividerDropsOnTinyTerminal(t *testing.T) {
 			t.Fatalf("showDivider() at height %d = %v, want %v", height, got, want)
 		}
 	}
+}
+
+// TestTranscriptKeepsNoRowBreakingControls pins the transcript's control-byte
+// hygiene. wrapLine already normalized CR and TAB; the remaining row-breaking
+// runes arrived from binary/odd tool output (a NUL from a file dump, a C1 byte
+// from a mis-decoded stream, a DEL) where the frame's cell model and the
+// terminal disagree: a C1 byte is an escape introducer to an 8-bit terminal
+// and the others are zero-width to cellWidth but not necessarily to the
+// terminal. They are painted as spaces; SGR styling (ESC) still passes through.
+func TestTranscriptKeepsNoRowBreakingControls(t *testing.T) {
+	for _, line := range []string{
+		"c1 \u009b seq",
+		"nul \x00 here",
+		"del \x7f here",
+		"bell \x07 here",
+		"tab\there",
+		"cr\rhere",
+		"multi\nline\x07content",
+	} {
+		t.Run(fmt.Sprintf("%q", line), func(t *testing.T) {
+			m := dragModel(t)
+			m.sidebarVisible = false
+			m.SetSize(80, 24)
+			m.chatLines = []string{UserStyle.Render(userLabel) + " " + line}
+			m.setViewportContent()
+			for i, row := range strings.Split(m.View().Content, "\n") {
+				for _, r := range row {
+					if r != '\n' && isRowBreakingRune(r) {
+						t.Fatalf("frame row %d holds a row-breaking rune %q: %q", i, r, row)
+					}
+				}
+			}
+		})
+	}
+
+	t.Run("SGR styling survives", func(t *testing.T) {
+		m := dragModel(t)
+		m.sidebarVisible = false
+		m.SetSize(80, 24)
+		m.chatLines = []string{UserStyle.Render(userLabel) + " plain \x1b[31mred\x1b[0m tail"}
+		m.setViewportContent()
+		if !strings.Contains(m.transcriptText(), "\x1b[31m") {
+			t.Fatal("SGR escape was stripped from the transcript")
+		}
+	})
 }

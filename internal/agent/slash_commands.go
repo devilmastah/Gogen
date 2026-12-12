@@ -30,6 +30,7 @@ var SlashCommands = []SlashCommand{
 	{Name: "/contextmode", Description: "Context mode: default or deep_dive", Web: false, TUI: true},
 	{Name: "/verbose", Description: "Toggle verbose tool output", Web: false, TUI: true},
 	{Name: "/think", Description: "Set thinking/reasoning level (off/low/medium/high) or show current level", Web: true, TUI: true},
+	{Name: "/settings", Description: "Live settings panel (TUI)", Web: false, TUI: true},
 	{Name: "/save-config", Description: "Write config to .gogen/", Web: false, TUI: true},
 	{Name: "/exit", Description: "Quit GoGen", Web: false, TUI: true},
 }

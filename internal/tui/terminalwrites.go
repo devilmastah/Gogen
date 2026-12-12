@@ -22,9 +22,9 @@ const tuiLogEnv = "GOGEN_TUI_LOG"
 // owns every row of a terminal-height frame. A raw line written above or
 // inside that frame is an unaccounted scroll: the renderer's cell diff no
 // longer matches the real screen, and the frame desyncs into ghost cursors
-// and stale columns. Startup notices already avoid this by routing through
-// tea's managed above-frame channel (see TUI.SetStartupNotices and Run), but
-// the rest of the tree logs directly — ~90 log.Printf calls across
+// and stale columns. Startup notices avoid it by being rendered inside the
+// frame as transcript lines (see TUI.SetStartupNotices and Run), but the rest
+// of the tree logs directly — ~90 log.Printf calls across
 // internal/agent, internal/session, and internal/server, plus a direct
 // os.Stderr write in agent.normalizeFetchMode. Several of those sit on the
 // hot turn path and can fire mid-frame: a failed delta save after a tool

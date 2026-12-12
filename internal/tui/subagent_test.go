@@ -189,7 +189,7 @@ func TestTUISpawnerBuildsChildrenThroughWorkspace(t *testing.T) {
 		t.Fatal("the hand-built child provider ran despite an attached workspace")
 		return nil
 	}
-	ws.SubagentSpawner = sp
+	ws.SetSubagentSpawner(sp)
 	// A live flag change marks the workspace: a workspace-built child reads
 	// it, while the hand-built path would have inherited the parent's value.
 	ws.SetSubagentMaxDepth(3)
@@ -268,7 +268,7 @@ func TestNewWithWorkspaceInstallsOneSpawner(t *testing.T) {
 		if ui.spawner == nil {
 			t.Fatal("runner built no spawner")
 		}
-		if ws.SubagentSpawner != ui.spawner {
+		if ws.GetSubagentSpawner() != agent.SubagentSpawner(ui.spawner) {
 			t.Fatal("workspace must carry the runner's spawner")
 		}
 		if got := a.SubagentSpawner(); got != agent.SubagentSpawner(ui.spawner) {
@@ -291,15 +291,27 @@ func TestNewWithWorkspaceInstallsOneSpawner(t *testing.T) {
 		}
 	})
 
-	t.Run("disabled", func(t *testing.T) {
+	t.Run("disabled installs the spawner but hides the tools", func(t *testing.T) {
+		// Phase 3 changed this contract on purpose: the runner installs the
+		// host spawner UNCONDITIONALLY (web parity — the workspace field is then
+		// write-once, so a live enable from the settings panel cannot race a
+		// child spawn reading it) and the FLAG alone gates the tools. The
+		// observable behaviour when subagents are off must still be "no
+		// subagent tools".
 		cfg := &config.Config{OpenAIModel: "default-model"}
 		a, ws := build(t, cfg)
 		ui := NewWithWorkspace(a, cfg, ws)
-		if ui.spawner != nil {
-			t.Fatal("subagents are off: the runner must not build a spawner")
+		if ui.spawner == nil {
+			t.Fatal("the runner must install the host spawner at construction")
 		}
-		if ws.SubagentSpawner != nil || a.SubagentSpawner() != nil {
-			t.Fatal("subagents are off: no spawner may be installed")
+		if ws.GetSubagentSpawner() == nil || a.SubagentSpawner() == nil {
+			t.Fatal("the spawner was not seeded on the workspace and the root agent")
+		}
+		if ws.GetSubagentEnabled() {
+			t.Fatal("subagents flag is on at construction")
+		}
+		if _, ok := a.AllowedToolNames()["subagent"]; ok {
+			t.Fatal("the subagent tool is exposed while the flag is off")
 		}
 	})
 }

@@ -197,10 +197,22 @@ func (m *Model) renderCompactingInput() string {
 // queuedSuffix is the input band's queued-messages count ("· N queued") —
 // the focused session's steering queue, mirrored like the progress fields
 // (switchToLive restores it on focus). Zero items → empty suffix.
+//
+// While a MODEL TURN is running and the user has text of their own queued, the
+// suffix also names the shortcut: Enter on the empty composer sends the queue
+// now (see sendQueuedNowOnEmptySubmit — the web's Send now button). It is
+// invisible otherwise, and the strip is the one place the user already looks to
+// see the backlog. A compaction has no round to stop at
+// (steerq.SendNowNoModelCall), so the hint stays off there rather than
+// promising something Enter cannot do.
 func (m *Model) queuedSuffix() string {
 	s := m.focusedSession()
 	if s == nil || s.queueLen() == 0 {
 		return ""
 	}
-	return DimStyle.Render(fmt.Sprintf("  · %d queued", s.queueLen()))
+	suffix := fmt.Sprintf("  · %d queued", s.queueLen())
+	if s.streaming && !s.compacting && s.countUserSteer() > 0 {
+		suffix += " (enter = send now)"
+	}
+	return DimStyle.Render(suffix)
 }

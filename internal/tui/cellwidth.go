@@ -149,14 +149,7 @@ func isRowBreakingRune(r rune) bool {
 // frame's own measure counts it as one cell while the terminal expands it to
 // the next tab stop and soft-wraps the row.
 func singleRow(s string) string {
-	clean := true
-	for _, r := range s {
-		if isRowBreakingRune(r) {
-			clean = false
-			break
-		}
-	}
-	if clean {
+	if !hasRowBreakingRune(s) {
 		return s
 	}
 	var b strings.Builder
@@ -169,6 +162,19 @@ func singleRow(s string) string {
 		b.WriteRune(r)
 	}
 	return b.String()
+}
+
+// hasRowBreakingRune reports whether s holds any rune singleRow would have to
+// replace (see isRowBreakingRune). It is the allocation-free first pass of
+// singleRow, factored out for callers that must also decide whether a value
+// needs splitting (splitModalRows) rather than flattening.
+func hasRowBreakingRune(s string) bool {
+	for _, r := range s {
+		if isRowBreakingRune(r) {
+			return true
+		}
+	}
+	return false
 }
 
 // padCells returns s padded with spaces to exactly width cells (measured the

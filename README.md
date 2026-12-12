@@ -249,10 +249,10 @@ While in the TUI:
 | `/mode` | Show current mode |
 | `/think` | Set thinking/reasoning level (`off`/`low`/`medium`/`high`) or show the current level |
 | `/context` | Show context window usage (tokens used, limit, compact threshold) |
-| `/new` | Start a fresh session; previous session is saved to disk |
+| `/new` | Start a fresh session; previous session is saved to disk. While a turn runs it opens a new live session instead — the busy one keeps its turn and stays in the sessions panel |
 | `/subagents` | Show the nested (subagent) sessions that ran in this session, with their final reports and status (when `subagent: on`); live children also appear as nested rows in the sessions panel |
 | `/resume` | List saved sessions (with message count and label) |
-| `/resume <id>` | Restore a saved session |
+| `/resume <id>` | Restore a saved session. A target still hosted live is focused instead; while a turn runs the session opens as a new live one (the running turn keeps going) |
 | `/resume latest` | Restore the most recent session other than the current one |
 | `/resume del <id>` | Delete a saved session |
 | `sessions` | Alias for `/resume` (list sessions) |
@@ -261,14 +261,59 @@ While in the TUI:
 | `/switch` | List the live sessions hosted in this TUI; `/switch <n>` focuses one (a turn running in the other keeps going) |
 | `/queue` (or `ctrl+q`) | Show the queued messages for the focused session; `d` removes the selected one, `D` clears the user's queued items, `s` sends the queue after the current round |
 | `/verbose` | Toggle verbose tool output |
+| `/settings` | Live settings panel (see [Settings panel](#settings-panel-tui)) |
 | `/save-config` | Write effective config to `.gogen/gogen.conf` |
 
 Type `/help` for the full list.
 
+### Settings panel (TUI)
+
+`/settings` opens the live settings panel: every value applies to the running
+process immediately. Rows are grouped into **Security** (command safety,
+allowlist, approvals, sandbox, command idle timeout), **Context** (context
+limit, compact threshold, keep-recent messages, tool-result cap, reserve
+tokens, last resort, smart compact, context mode), **Tools** (web fetch/search,
+tree-sitter, output spill), **Features** (project board and its ticket cap,
+subagents with their model, depth and concurrency, skills, terminal tools, code
+index, review agent, automations), **Index** (embedding provider and model,
+chunking, file watch, rerank), **Project** (test/lint command, workspace
+instructions, join queued messages) and **Sessions** (saved-session retention,
+preserve reasoning). Enabling subagents or automations from the panel installs
+their host runner immediately; the tools and the scheduler follow the toggle.
+
+Keys: `↑↓`/`j`/`k` move, `←→`/`h`/`l` change a value, `enter` cycles an
+enum/on-off row or opens the editor on a text/number row, `e` edits, `s`
+saves, `esc` closes. The panel is mouse-aware: click a row to select it, click
+a value to apply it, click the value of a text row to edit it, and use the
+wheel to scroll.
+
+Changes are applied live and persisted to `.gogen/gogen.conf` (or the global
+config in `--global` mode) when you press `s` or close the panel. Secrets follow
+the same policy as the browser's settings modal: the panel never displays a
+stored key (the field opens empty, and leaving it empty keeps the stored one), a
+key the file already stores survives a save, a key that only came from the
+environment is not written, and a key you type is stored with the file
+restricted to your user. Options that need a restart or only exist in web mode
+(listener/TLS/auth, MCP servers, provider profiles, prompt templates) stay in
+the browser settings modal.
+
 While a turn runs the composer stays editable: **Enter** queues the message
 (queued items run in order when the turn ends — see the web UI's
 **Steering** note; the same queue backs both hosts) and **ctrl+c**
-interrupts, which also drops the user's own queued items.
+interrupts, which also drops the user's own queued items. **Enter** on the
+empty composer sends the queue right away — the running turn stops at its next
+round boundary, so the queued message runs instead of waiting for the whole
+turn (the web's **Send now** button; while a message waits the busy strip names
+the shortcut next to the count). Other commands typed
+while a turn runs wait for the idle state; `/queue` and the session commands
+are the exceptions, because none of them rebinds the busy agent: `/new` opens
+a new live session, `/switch <n>` moves between the live ones, and
+`/resume <id>` focuses the target when it is already live or opens it as a new
+live session when it is only saved (the same paths as `/open` and `n` in the
+sessions panel). The busy session keeps its turn running in the background, so
+`/switch` or a click on its row brings you back to it — and to its steering
+queue. `/resume del <current>` still waits: it replaces the current session on
+the same agent.
 
 ## Supported languages
 
@@ -1079,12 +1124,16 @@ mode it is fixed to the project directory and the input is hidden.
 - **A child has one logical return path** (like the other agent harnesses):
   the run's final message — the `subagent` tool result for a foreground child,
   or a compact terminal event for a background one — plus one exact reply per
-  `send_message`. Background parents use `wait_agent` to block for the main run
-  and `get_agent_result` to pull its authoritative bounded report; the report
-  remains available from the persisted child after the live retention window.
-  Children never push interim progress into the parent conversation as turns;
-  the parent checks `list_agents` (which lists each child's latest progress
-  line) and the user watches the child pane.
+  `send_message`. A message typed into a foreground child's pane while it runs
+  (queued, or sent with **Send now**) is finished before that tool result
+  returns — the runtime is unregistered with the run, so the message would
+  otherwise be dropped — and the result then carries the extended run's final
+  answer with a note saying so. Background parents use `wait_agent` to block
+  for the main run and `get_agent_result` to pull its authoritative bounded
+  report; the report remains available from the persisted child after the live
+  retention window. Children never push interim progress into the parent
+  conversation as turns; the parent checks `list_agents` (which lists each
+  child's latest progress line) and the user watches the child pane.
 - **Max concurrent subagents** (`subagent_max_concurrent`, default `4`): caps
   how many subagents may run at the same time for one session, in both the web
   UI and the TUI. The Subagents tab's numeric input live-toggles it like the

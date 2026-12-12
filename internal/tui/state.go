@@ -41,8 +41,9 @@ const (
 	ModalCompletion
 	ModalSubagents
 	ModalLiveSessions
-	ModalConfirm // generic yes/no confirmation (sidebar session delete)
-	ModalQueue   // queued steering messages (/queue — steering.go)
+	ModalConfirm  // generic yes/no confirmation (sidebar session delete)
+	ModalQueue    // queued steering messages (/queue — steering.go)
+	ModalSettings // live settings panel (/settings — settings_modal.go)
 )
 
 // modelChangedMsg is sent by the TUI runner when a background agent state
@@ -101,6 +102,9 @@ type Model struct {
 	// installSubagentSpawner); nil when subagents are disabled. The Model
 	// only reads it to attach the /subagents list.
 	spawner *tuiSubagentSpawner
+	// automations owns the host scheduler (see automations.go); nil in
+	// Models built directly (tests), where the toggle only moves the flag.
+	automations *automationHost
 	// inUpdate marks the Update goroutine while it executes a message. Host
 	// messages are posted INLINE from any other goroutine, but a host path
 	// that runs ON the loop (the quit sweep, the sidebar's close action) must
@@ -189,6 +193,29 @@ type Model struct {
 	confirmText    string
 	confirmAction  func() (tea.Model, tea.Cmd)
 	confirmRestore ModalKind
+	// Settings panel (ModalSettings — settings_modal.go). settingsCursor
+	// indexes settingsTable; settingsScroll is the first visible DISPLAY row
+	// (group headers are synthetic rows, so the two differ); settingsHover is
+	// the row under the pointer as table index+1 (0 = none, matching the
+	// sidebar footer convention); settingsEdit is the active text editor (nil
+	// while browsing); settingsDirty marks live values changed since the last
+	// persist, so closing without changes never writes the config file.
+	settingsCursor int
+	settingsScroll int
+	settingsHover  int
+	settingsEdit   *settingsEdit
+	settingsDirty  bool
+	// settingsScrollFree is set by the wheel: the window keeps the wheel's
+	// position instead of snapping back to the cursor, until the next key press
+	// (which re-anchors it on the cursor before acting).
+	settingsScrollFree bool
+	// settingsForceSecrets is latched when a secret row is committed (the user
+	// typed a key): the next persist writes every secret and restricts the file
+	// to 0600, so a freshly typed key is actually stored.
+	settingsForceSecrets bool
+	// settingsStatus is the panel's one-line feedback (validation hint, save
+	// result); cleared on the next key press.
+	settingsStatus string
 	// workspace spawns additional live sessions (/open) through the shared
 	// web lifecycle core; nil keeps single-session hosting.
 	workspace *server.Workspace
@@ -354,6 +381,12 @@ type Model struct {
 	// demand (see Model.plainLine) instead of being cached per row.
 	selectionYOff int // viewport YOffset at selection start (for stable coordinates)
 	selection     *SelectionState
+	// composerDragging is true while a mouse drag is selecting text inside the
+	// COMPOSER (the input band). The textarea keeps its own selection state
+	// (unexported), so this flag only tracks whether a drag is in flight — the
+	// motion/release handling in composer_mouse.go needs it to know whether to
+	// extend or end the selection.
+	composerDragging bool
 	// Render caches — recomputed only when inputs change.
 	dividerCache       string
 	dividerCacheWidth  int
@@ -484,7 +517,7 @@ func NewModel(a *agent.Agent, cfg *config.Config) *Model {
 // workspace creates inherits it), the Model only attaches its list — the child
 // registry must not be duplicated per Model.
 func (m *Model) installSubagentSpawner() {
-	if m.agent == nil || m.cfg == nil || !m.cfg.SubagentEnabled() {
+	if m.agent == nil || m.cfg == nil || !m.subagentsEnabled() {
 		return
 	}
 	if m.spawner == nil {
@@ -547,39 +580,46 @@ func (m *Model) SetSize(width, height int) {
 	if inputLines < 1 {
 		inputLines = 1
 	}
-	// Busy band: while a turn (or compaction) runs, the progress strip
-	// renders as one row INSIDE the input band and the composer gives it a
-	// row (busyStripRows) — the band's total height is unchanged, so a turn
-	// boundary never shifts the viewport (the zero-layout-jump invariant
-	// padInputBand served). The composer stays visible and editable: Enter
-	// queues (steering), ctrl+c interrupts. bandLines is the band's TOTAL
-	// height and what the viewport budget is computed from; the textarea
-	// gets the band minus the strip's row. (Budgeting the viewport from the
-	// textarea height instead would hand the strip's row back to the
-	// viewport, growing the frame one row past the terminal at every turn
-	// start — the inline renderer would scroll and desync.)
+	// Busy band: while a turn (or compaction) runs, the progress strip adds a
+	// row ABOVE the composer (busyStripRows) and the TRANSCRIPT gives that row
+	// back — the viewport shrinks by one, the composer keeps every row it has.
+	//
+	// The alternative (the strip taking a row OUT of the composer) is the
+	// reported "the input bar jumps around": the composer is anchored at the
+	// BOTTOM of the band, so losing a row moved the draft text and the caret
+	// down one row at every turn start and back up at every turn end. Row
+	// accounting is bottom-up — status bar (1), composer (inputLines), strip
+	// (0/1), divider (0/1), viewport (rest) — so the two rows the user is
+	// looking at (composer, status bar) never move; only the divider and the
+	// transcript's bottom edge step up by one while a turn runs.
+	//
+	// bandLines stays the band's TOTAL height and what both the viewport
+	// budget and renderMainColumn work from, so the rendered band can never
+	// disagree with the budgeted one (an over-tall frame scrolls the inline
+	// renderer and desyncs its cell diff).
 	stripRows := m.busyStripRows()
-	bandLines := inputLines
-	textareaHeight := inputLines - stripRows
-	if textareaHeight < 1 {
-		// A one-row composer cannot give up its row: the strip adds a band
-		// row instead (the viewport budget absorbs it; the frame stays
-		// exact).
-		textareaHeight = 1
-		bandLines++
-	}
+	bandLines := inputLines + stripRows
+	textareaHeight := inputLines
 
 	dividerRows := 1 // the divider above the input band (see showDivider)
 	if !m.showDivider() {
 		dividerRows = 0
 	}
+	// Short-terminal priority: the input band gives way before the chat viewport
+	// does — EXCEPT while the busy strip is rendered. Taking the strip's row back
+	// out of the band (the old rule) hands it straight to the composer's top
+	// row, i.e. it reintroduces the very jump the band budget above removed, so
+	// a busy band keeps its rows and the transcript goes down to its last one
+	// instead. (An idle band keeps the documented 3-row viewport floor: there is
+	// nothing to protect, and the composer gets its rows back when the terminal
+	// grows — see preferredInputLines.)
+	vpFloor := 3
+	if stripRows > 0 {
+		vpFloor = 1
+	}
 	vpHeight := height - statusBarHeight - bandLines - dividerRows
-	if vpHeight < 3 {
-		// Short terminal: shrink the input band before taking rows from
-		// the chat viewport, then floor the viewport at a single row. The
-		// band floors at strip+composer while busy (2) and at the composer
-		// alone when idle (1).
-		bandLines -= 3 - vpHeight
+	if vpHeight < vpFloor {
+		bandLines -= vpFloor - vpHeight
 		if minBand := 1 + stripRows; bandLines < minBand {
 			bandLines = minBand
 		}
@@ -632,15 +672,17 @@ func (m *Model) showDivider() bool {
 	return m.height >= 4
 }
 
-// busyStripRows reports how many rows the busy progress strip contributes
-// to the input band: 1 while a turn (or compaction) runs and the terminal
-// is tall enough to hold the strip NEXT TO the composer (status bar +
-// divider + strip + one-row composer + one-row viewport = 5), 0 otherwise.
-// A terminal shorter than that keeps the pre-steering composer-only band —
-// the alternative (rendering the strip anyway) would grow the frame past
-// the terminal and desync the inline renderer. SetSize budgets the band
-// from this and renderMainColumn renders from it: one predicate, so the
-// rendered band can never disagree with the budgeted one and overflow.
+// busyStripRows reports how many rows the busy progress strip ADDS to the
+// input band: 1 while a turn (or compaction) runs and the terminal is tall
+// enough to hold the strip NEXT TO the composer (status bar + divider + strip
+// + one-row composer + one-row viewport = 5), 0 otherwise. The row comes out
+// of the TRANSCRIPT — never out of the composer, whose rows are what the user
+// is typing into (see SetSize). A terminal shorter than that keeps the
+// pre-steering composer-only band: rendering the strip anyway would grow the
+// frame past the terminal and desync the inline renderer. SetSize budgets the
+// band from this and renderMainColumn renders from it, and composerBandGeometry
+// hit-tests from it: one predicate, so the rendered band can never disagree
+// with the budgeted one.
 func (m *Model) busyStripRows() int {
 	if m.height < 5 {
 		return 0

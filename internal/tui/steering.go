@@ -73,6 +73,26 @@ func (s *liveSession) sendNow() steerq.SendNowResult {
 	return res
 }
 
+// sendQueuedNowOnEmptySubmit runs Enter on an EMPTY composer: when user text
+// is waiting in the FOCUSED session's queue, the running turn is asked to stop
+// at its next round boundary so the queue drains right away — the TUI's
+// counterpart of the web queued bubble's Send now button, and the same request
+// the /queue modal's `s` key makes (steerq.CheckSendNow owns the rule and the
+// wording, so both surfaces say the same thing).
+//
+// Enter on an empty composer has always been a no-op, and stays one when the
+// user has nothing of their own waiting: a queue holding only machine
+// deliveries (notices, targeted replies) does not arm a yield, exactly like the
+// modal's SendNowReady(""). The queue itself is never touched — a hard cancel
+// (ctrl+c) is what drops queued text.
+func (m *Model) sendQueuedNowOnEmptySubmit() {
+	s := m.focusedSession()
+	if s == nil || s.countUserSteer() == 0 {
+		return
+	}
+	m.statusMsg = s.sendNow().Message()
+}
+
 // enqueueSteer queues the user's text against the FOCUSED session while it
 // is busy (a turn running or a compaction in flight): strictly FIFO with
 // system deliveries, delivered as the next user turn at the next terminal
@@ -246,6 +266,19 @@ func (m *Model) submitBusy() bool {
 // session's agent without touching the focused transcript — their events
 // buffer in the session's replay queue and their terminal routes back here
 // through handleTurnFinishedMsg.
+// joinQueuedEnabled reads the LIVE join_queued flag: the workspace store in
+// production (the settings panel edits it), the startup config in tests/embeds.
+// Reading m.cfg here made a runtime toggle a silent no-op.
+func (m *Model) joinQueuedEnabled() bool {
+	if m == nil {
+		return false
+	}
+	if m.workspace != nil {
+		return m.workspace.JoinQueued()
+	}
+	return m.cfg != nil && m.cfg.JoinQueuedEnabled()
+}
+
 func (m *Model) drainSessionQueue(s *liveSession) tea.Cmd {
 	if s == nil || s.streaming || s.compacting || s.steerQ.Len() == 0 {
 		return nil
@@ -254,7 +287,7 @@ func (m *Model) drainSessionQueue(s *liveSession) tea.Cmd {
 	// messages does too. A TARGETED send_message delivery always gets its
 	// own turn, because its reply capture is armed per delivery and must
 	// stay 1:1 with the tool call. The head-run rule is steerq.Batch.
-	batch := s.steerQ.Take(len(s.steerQ.Batch(m.cfg.JoinQueuedEnabled())))
+	batch := s.steerQ.Take(len(s.steerQ.Batch(m.joinQueuedEnabled())))
 	item := batch[0]
 	// text is the turn prompt (steerq.JoinText: TUI turns carry no images);
 	// display is the focused transcript's system line (one notice per
@@ -323,10 +356,56 @@ func (m *Model) noticeTarget(sid string) *liveSession {
 	return m.turnSession()
 }
 
+// isNewSessionCommand reports whether trimmed input asks for a fresh /new
+// session. Matched exactly (the bare word and the slash form): any longer
+// phrase starting with "new" is chat, which agent.IsCommandInput already
+// classifies as steerable, and the mid-turn path must keep queuing it as
+// steering instead of opening a session the user did not mean.
+func isNewSessionCommand(trimmed string) bool {
+	return trimmed == "new" || trimmed == "/new"
+}
+
+// busyFocusCommand reports whether trimmed input is a session command that
+// only FOCUSES or OPENS a live session — the operations that never rebind the
+// focused agent. handleSubmitKey lets these run mid-turn (the web's multi-pane
+// rule: another pane can be focused while one streams), because:
+//
+//   - /switch <n> and the live-sessions modal only flip focus (switchToLive
+//     joins a running turn instead of rebinding);
+//   - /resume <id>/sessions <id> route through resumeSavedRow: a target still
+//     hosted live is FOCUSED, a saved one is SPAWNED as its own live agent;
+//   - /open spawns through the shared workspace factory.
+//
+// /new is handled by the caller (it must spawn, not rebind). Anything that
+// rebinds the busy agent stays refused: /fork, and "resume del <current>"
+// (deleting the current session starts a fresh one in its place — the same
+// hazard as /new). Deleting a NON-current session is safe and stays allowed.
+// /resume and /sessions with no argument only list, which is safe too.
+func (m *Model) busyFocusCommand(trimmed string) bool {
+	if commandWord(trimmed, "switch") || commandWord(trimmed, "open") {
+		return true
+	}
+	cmd, args := agent.ParseSessionCommand(trimmed)
+	if cmd != "resume" && cmd != "sessions" {
+		return false
+	}
+	if args == "" {
+		return true // list modal; selecting a row goes through resumeSavedRow
+	}
+	if id, isDel, err := agent.ParseResumeDelArg(args); isDel || err != nil {
+		// "resume del <id>": only a non-current delete avoids the rebind
+		// (the current one starts a replacement session on the same agent).
+		return err == nil && m.agent != nil && id != m.agent.SessionID
+	}
+	return true
+}
+
 // isBusyCommand reports whether input is command-shaped (a slash command or a
 // bare command word) and must therefore be REFUSED with a hint while a turn
-// runs — commands like /new or /resume would rebind the session mid-turn —
-// instead of being queued as chat. /queue is intercepted earlier.
+// runs — commands like /fork would rebind the session mid-turn — instead of
+// being queued as chat. The exceptions are intercepted first by
+// handleSubmitKey: /queue and /new, plus the focus-only session commands
+// (see busyFocusCommand) that keep both sessions live.
 //
 // The classification itself lives in agent.IsCommandInput, shared with the
 // web's busy gate: the two surfaces used to keep separate word lists and

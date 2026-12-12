@@ -268,11 +268,37 @@ func (m *Model) pasteTocTooltip(lines []string, railCol, dotY int) {
 	}
 }
 
+// normalizeTooltipText makes a prompt safe to paint inside the tooltip box:
+// tabs are expanded to the transcript's tabWidthCells (the terminal would
+// otherwise jump to its own tab stop) and every other row-breaking rune (CR,
+// DEL/C1, the remaining C0 controls) becomes a space, while the prompt's own
+// line breaks are preserved — each becomes a box row.
+func normalizeTooltipText(text string) string {
+	if !hasRowBreakingRune(text) {
+		return text
+	}
+	lines := strings.Split(text, "\n")
+	spaces := strings.Repeat(" ", tabWidthCells)
+	for i, l := range lines {
+		lines[i] = singleRow(strings.ReplaceAll(l, "\t", spaces))
+	}
+	return strings.Join(lines, "\n")
+}
+
 // buildTocTooltipBox renders the hover preview's bordered box ("Prompt N"
 // plus up to six wrapped lines of the prompt text) at the given visible
 // width; every row is exactly w cells wide. Extracted from pasteTocTooltip
 // so the geometry is unit-testable.
 func buildTocTooltipBox(text string, index, w int) []string {
+	// The prompt text is RAW input (pasted code, command output): a TAB is
+	// expanded by the terminal to the next tab stop while the box measured it
+	// as a single cell (and ansi.Wrap counts it as one, so the row wraps
+	// early), and a CR sends the pen back over the row — either way the box
+	// row paints wider than its border, the terminal soft-wraps it and every
+	// row below shifts. Expand tabs (the transcript's rule, see wrapLine) and
+	// neutralize the other row-breaking runes, keeping the prompt's own line
+	// breaks (they become box rows below).
+	text = normalizeTooltipText(text)
 	// wrapCells, not lipgloss.Wrap: a prompt holding a ZWJ/skin-tone cluster
 	// would wrap late by the grapheme-vs-wcwidth difference and the box row
 	// would come out wider than its border (see cellWidth).

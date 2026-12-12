@@ -50,18 +50,25 @@ func exactAny(forms ...string) func(input, trimmed string) bool {
 	}
 }
 
+// commandWord reports whether trimmed is name or /name, bare or followed by a
+// space and arguments — the input shapes commandWithArgs dispatches. Exported
+// to the busy gate (steering.go), which classifies a command without running
+// it.
+func commandWord(trimmed, name string) bool {
+	bare, slash := name, "/"+name
+	return trimmed == bare || strings.HasPrefix(trimmed, bare+" ") ||
+		trimmed == slash || strings.HasPrefix(trimmed, slash+" ")
+}
+
 // commandWithArgs matches a bare command, its slash form, and either form
 // followed by a space and arguments.
 func commandWithArgs(name string) func(input, trimmed string) bool {
-	bare, slash := name, "/"+name
-	return func(_, trimmed string) bool {
-		return trimmed == bare || strings.HasPrefix(trimmed, bare+" ") ||
-			trimmed == slash || strings.HasPrefix(trimmed, slash+" ")
-	}
+	return func(_, trimmed string) bool { return commandWord(trimmed, name) }
 }
 
 var tuiCommands = []tuiCommand{
 	{match: exactAny("help", "/help"), run: cmdHelp},
+	{match: exactAny("settings", "/settings"), run: cmdSettings},
 	{match: exactAny("exit", "/exit", "quit", "/quit"), run: cmdExit},
 	{match: exactAny("compact", "/compact"), run: cmdCompact},
 	{match: commandWithArgs("smartcompact"), run: cmdSmartCompact},
@@ -161,6 +168,14 @@ func cmdSubagents(m *Model, input, trimmed string) (bool, bool, tea.Cmd) {
 
 func cmdHelp(m *Model, input, trimmed string) (bool, bool, tea.Cmd) {
 	m.modal = ModalHelp
+	return true, false, nil
+}
+
+// cmdSettings opens the live settings panel: every value applies to the
+// running process immediately, and changes are written to the config file on
+// save/close (see settings_modal.go).
+func cmdSettings(m *Model, input, trimmed string) (bool, bool, tea.Cmd) {
+	m.openSettings()
 	return true, false, nil
 }
 
@@ -461,7 +476,7 @@ func (m *Model) applySessionSwitch(result agent.SessionCommandResult) tea.Cmd {
 }
 
 func cmdSaveConfig(m *Model, input, trimmed string) (bool, bool, tea.Cmd) {
-	if err := m.saveConfig(false); err != nil {
+	if err := m.saveConfig(); err != nil {
 		m.appendChatLine(ErrorStyle.Render(fmt.Sprintf("Save config failed: %v", err)))
 	}
 	return true, false, nil
@@ -505,14 +520,44 @@ func cmdDir(m *Model, input, trimmed string) (bool, bool, tea.Cmd) {
 	} else {
 		m.agent.SetWorkingDir(absDir)
 		m.agent.AfterWorkingDirChange()
+		// Keep the process-wide host state in step. Agent.SetWorkingDir moves
+		// the shared executor but NOT the workspace's working dir, the shared
+		// code index, or the config path: new sessions (/open) seed from
+		// ws.GetWorkingDir() and both persistence paths resolve their file from
+		// it, so without this a /dir left the panel saving into the project you
+		// left. The web handler does the same (ws_workingdir.go).
+		if m.workspace != nil {
+			m.workspace.SetWorkingDir(absDir)
+			if ix := m.workspace.CodeIndex(); ix != nil {
+				ix.SetWorkingDir(absDir)
+			}
+		}
 		m.appendChatLine(SystemStyle.Render(fmt.Sprintf("Changed working directory to: %s", absDir)))
 	}
 	m.checkPersistError()
 	return true, false, nil
 }
 
-func (m *Model) saveConfig(includeSecrets bool) error {
-	cfgPath, guidelinesPath, err := m.agent.SaveConfig(m.cfg, includeSecrets)
+// saveConfig writes the effective config: the startup config with every live
+// value overlaid (Workspace.EffectiveConfig), so a save never reverts a
+// settings-panel change or a /smartcompact, /contextmode toggle made earlier
+// in the run. Secrets follow the shared policy (ConfigFileHasStoredSecrets):
+// keys the target file already stores are preserved, while keys that only
+// came from the environment are never copied to disk. The guidelines sidecar
+// is still written by the agent (project mode).
+//
+// Without a workspace (tests, single-session embeds) it falls back to the
+// startup config and writes no secrets — the historical behavior.
+func (m *Model) saveConfig() error {
+	cfg := m.cfg
+	includeSecrets := false
+	if m.workspace != nil {
+		if eff := m.workspace.EffectiveConfig(); eff != nil {
+			cfg = eff
+		}
+		includeSecrets = m.workspace.ConfigFileHasStoredSecrets()
+	}
+	cfgPath, guidelinesPath, err := m.agent.SaveConfig(cfg, includeSecrets)
 	if err != nil {
 		return err
 	}

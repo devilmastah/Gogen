@@ -66,6 +66,43 @@ type tuiSubagentSpawner struct {
 	// providerFactory builds the child provider for the nil-workspace path;
 	// nil = the OpenAI with-profiles default (tests inject a mock).
 	providerFactory func(cfg *config.Config, parent *agent.Agent) llm.LLMProvider
+
+	// cfgMu guards cfgFn, the LIVE config accessor every child seeds from. The
+	// settings panel writes the workspace runtime overlay, so production points
+	// this at ws.GetRuntimeConfig(): a subagent_model / subagent_thinking_level
+	// change then applies to the NEXT spawn (the web spawner reads its overlay
+	// the same way). nil falls back to the startup cfg pointer (tests/embeds).
+	cfgMu sync.RWMutex
+	cfgFn func() config.Config
+}
+
+// childConfig is the config a child seeds from: the live overlay when the host
+// wired one, else the startup config (nil-safe: the zero config).
+func (sp *tuiSubagentSpawner) childConfig() config.Config {
+	if sp == nil {
+		return config.Config{}
+	}
+	sp.cfgMu.RLock()
+	fn, cfg := sp.cfgFn, sp.cfg
+	sp.cfgMu.RUnlock()
+	if fn != nil {
+		return fn()
+	}
+	if cfg == nil {
+		return config.Config{}
+	}
+	return *cfg
+}
+
+// setConfigFn wires the live config accessor (the workspace runtime overlay in
+// production). Nil clears it back to the startup config.
+func (sp *tuiSubagentSpawner) setConfigFn(fn func() config.Config) {
+	if sp == nil {
+		return
+	}
+	sp.cfgMu.Lock()
+	sp.cfgFn = fn
+	sp.cfgMu.Unlock()
 }
 
 // The TUI host must satisfy the CONTINUABLE contract: that is what makes the
@@ -80,6 +117,11 @@ var _ agent.ContinuableSubagentSpawner = (*tuiSubagentSpawner)(nil)
 func newTUISubagentSpawner(cfg *config.Config, ws *server.Workspace) *tuiSubagentSpawner {
 	sp := &tuiSubagentSpawner{cfg: cfg, ws: ws}
 	sp.Spawner = subagents.New[*childHandle](sp)
+	if ws != nil {
+		// Children seed from the live overlay, not the startup snapshot: the
+		// settings panel edits that overlay, and the web spawner reads it too.
+		sp.setConfigFn(ws.GetRuntimeConfig)
+	}
 	return sp
 }
 
@@ -114,11 +156,14 @@ func (sp *tuiSubagentSpawner) newChildAgent(parent *agent.Agent) *agent.Agent {
 	if sp.ws != nil {
 		return sp.ws.NewSessionAgent(nil, session.NewID())
 	}
+	// Snapshot the LIVE config once: the child's options dereference it below,
+	// and a concurrent panel edit must not be observed half-applied.
+	cfg := sp.childConfig()
 	return agent.NewSessionAgent(agent.SessionAgentOptions{
 		Provider:              sp.childProvider(parent),
 		Executor:              parent.Executor,
 		Store:                 parent.SessionStore,
-		Config:                sp.cfg,
+		Config:                &cfg,
 		GlobalMode:            parent.GlobalMode,
 		ProjectFilePath:       parent.ProjectFilePath,
 		ProjectGuidelines:     parent.ProjectGuidelines,
@@ -160,12 +205,13 @@ func (sp *tuiSubagentSpawner) newChildAgent(parent *agent.Agent) *agent.Agent {
 // default), like the parent: a model inherited from a secondary provider must
 // route to its owning endpoint, not fall back to the default client (D9).
 func (sp *tuiSubagentSpawner) childProvider(parent *agent.Agent) llm.LLMProvider {
+	cfg := sp.childConfig()
 	if sp.providerFactory != nil {
-		return sp.providerFactory(sp.cfg, parent)
+		return sp.providerFactory(&cfg, parent)
 	}
 	openaiProv := llm.NewOpenAIProviderWithProfiles(
-		llm.ProviderProfiles(sp.cfg.OpenAIKey, sp.cfg.OpenAIModel, sp.cfg.OpenAIURL, sp.cfg.OpenAIAPI, sp.cfg.OpenAIProviders),
-		sp.cfg.OpenAIModel, parent.WorkingDir, nil)
+		llm.ProviderProfiles(cfg.OpenAIKey, cfg.OpenAIModel, cfg.OpenAIURL, cfg.OpenAIAPI, cfg.OpenAIProviders),
+		cfg.OpenAIModel, parent.WorkingDir, nil)
 	if pp, ok := parent.Provider.(*llm.OpenAIProvider); ok {
 		// Share the parent's per-endpoint catalog cache too: a child must not
 		// re-download the catalog the parent already holds.
@@ -249,7 +295,8 @@ func (sp *tuiSubagentSpawner) Spawn(ctx context.Context, parent *agent.Agent, jo
 	// (fail open). The parent tier passes the qualified selector form
 	// ("profile/id" for a non-default owner) so the child selects the
 	// SAME (profile, ID) the parent runs on.
-	m, src := agent.ResolveSubagentModel(model, sp.cfg.SubagentModel, parent.CurrentModelRef().String(), sp.cfg.OpenAIModel)
+	cfg := sp.childConfig()
+	m, src := agent.ResolveSubagentModel(model, cfg.SubagentModel, parent.CurrentModelRef().String(), cfg.OpenAIModel)
 	if err := agent.ApplySubagentModel(ctx, child, m, src); err != nil {
 		return "", err
 	}
@@ -258,7 +305,7 @@ func (sp *tuiSubagentSpawner) Spawn(ctx context.Context, parent *agent.Agent, jo
 	// inherit the parent's live level. A level the child's final model
 	// does not accept is omitted (shared helper, so the hosts cannot
 	// drift).
-	agent.ApplySubagentThinkingLevel(child, parent, sp.cfg.SubagentThinkingLevel)
+	agent.ApplySubagentThinkingLevel(child, parent, cfg.SubagentThinkingLevel)
 	label := agent.SubagentLabel(job)
 	_, _ = child.RenameSession(label)
 	// The job wrapper applies AFTER label derivation, so the /subagents

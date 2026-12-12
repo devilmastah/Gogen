@@ -40,6 +40,12 @@ type TUI struct {
 	// disabled.
 	spawner *tuiSubagentSpawner
 
+	// automations is the host scheduler handle (see automations.go). The runner
+	// starts it before Run (so the startup line is not swallowed by the render
+	// diversion) and hands it over for live settings toggles. Nil keeps the
+	// panel's automations toggle to the flag only (tests, embeds).
+	automations *automationHost
+
 	// program is the running Bubble Tea program, stored atomically: it is
 	// written in Run and read by ForceRender from the background
 	// validation goroutine.
@@ -48,12 +54,15 @@ type TUI struct {
 	// that arrived before Run started, so the first render reflects it.
 	modelChanged atomic.Bool
 	// startupNotices holds setup-phase messages (model selection, session
-	// restore) surfaced through the managed render path instead of raw
-	// stderr: the inline renderer owns every row of the terminal-height
-	// frame, and an untracked line above it desyncs the cell diff from the
-	// real screen (ghost cursors, stale columns). Set before Run via
-	// SetStartupNotices; delivered via Println in order once the program's
-	// event loop starts consuming.
+	// restore). They are written INTO the frame as system transcript lines
+	// (see Run and Model.appendStartupNotices): the inline frame is exactly
+	// terminal-height, so it owns every row of the screen and there is no
+	// "above the frame" to print into — not even through tea's managed
+	// Println path, whose insert-above scroll scrubs the frame's first row
+	// and leaves the renderer's cursor model out of step with the terminal
+	// (the corruption then shows up on the next partial repaint, e.g. a
+	// model switch, and only a resize — which repaints every row — clears
+	// it).
 	startupNotices []string
 }
 
@@ -72,7 +81,12 @@ func NewWithWorkspace(a *agent.Agent, cfg *config.Config, ws *server.Workspace) 
 	// (like the web server) and the root agent gets it explicitly (it was
 	// built by setup, not by the workspace). A nil workspace keeps the
 	// per-Model fallback (tests, single-session embeds).
-	if a != nil && cfg != nil && cfg.SubagentEnabled() {
+	if a != nil && cfg != nil {
+		// Unconditional, like the web server: the spawner is host machinery, and
+		// the FLAG (workspace store) gates the tools. Installing it here keeps
+		// the workspace's spawner write-once, so enabling subagents live from
+		// the settings panel only flips the flag — it never mutates a field a
+		// child spawn may be reading from another goroutine.
 		t.spawner = newTUISubagentSpawner(cfg, ws)
 		if ws != nil {
 			ws.SetSubagentSpawner(t.spawner)
@@ -107,10 +121,23 @@ func (t *TUI) installJobNoticeHook(m *Model, deliver func(summary string)) {
 	t.agent.SetJobNoticeHook(jobNoticeHookFor(root, deliver))
 }
 
+// StartAutomations starts the host automation scheduler when enabled and keeps
+// the handle so the settings panel can toggle it live. Call BEFORE Run: the
+// scheduler's startup line then reaches stderr instead of the terminal-owning
+// render diversion Run installs. The returned stop func is idempotent; the
+// caller defers it (Run adopts the handle, it does not own the shutdown).
+func (t *TUI) StartAutomations(ctx context.Context, enabled bool) func() {
+	h := newAutomationHost(ctx)
+	h.Sync(enabled)
+	t.automations = h
+	return h.Stop
+}
+
 // SetStartupNotices stores pre-TUI messages (setup banners) that Run
-// delivers through tea's managed above-frame channel rather than raw
-// stderr, whose untracked lines ahead of the inline frame desync the
-// renderer. Call before Run.
+// renders inside the frame as system transcript lines. Neither raw stderr
+// nor tea's Println can be used: the frame is terminal-height, so any line
+// written outside it corrupts the screen (see the startupNotices comment).
+// Call before Run.
 func (t *TUI) SetStartupNotices(notices []string) {
 	t.startupNotices = notices
 }
@@ -134,6 +161,16 @@ func (t *TUI) Run(ctx context.Context) {
 	m.ctx = ctx
 	m.workspace = t.workspace
 	m.spawner = t.spawner
+	// The /subagents list sink is attached unconditionally: the settings panel
+	// can enable subagents at runtime, and NewModel only attaches it when the
+	// flag was already on at build time.
+	if m.spawner != nil {
+		m.spawner.setRecorder(m.recordSubagent)
+	}
+	// Automation scheduler: the runner owns its lifetime (it starts before the
+	// terminal-owning renderer exists, so its startup line reaches stderr) and
+	// hands the handle over for live toggles from the settings panel.
+	m.automations = t.automations
 
 	// From here until p.Run returns, the inline renderer owns the terminal:
 	// divert every diagnostic write away from it (see divertTerminalWrites
@@ -175,22 +212,16 @@ func (t *TUI) Run(ctx context.Context) {
 	if m.spawner != nil && m.spawner != t.spawner {
 		m.spawner.setSender(func() programSender { return sender }, &m.programStopped)
 	}
-	// Startup notices must never hit the terminal as raw stderr writes: the
-	// inline renderer owns every row of the terminal-height frame, and an
-	// untracked line above it forces unaccounted scrolls that desync the
-	// cell diff from the real screen (ghost cursors, stuck columns).
-	// Println sends on the program's unbuffered message channel, so this
-	// goroutine delivers the notices in order as soon as Run's event loop
-	// starts consuming; if the program exits first, process teardown
-	// reclaims the blocked send.
-	if len(t.startupNotices) > 0 {
-		notes := t.startupNotices
-		go func() {
-			for _, n := range notes {
-				p.Println(n)
-			}
-		}()
-	}
+	// Startup notices go INTO the frame, before the first render: the frame
+	// is terminal-height, so a line written outside it cannot be accounted
+	// for. tea.Println is no help here — its insert-above scrolls the screen,
+	// writes the notice over the frame's first row and leaves the renderer's
+	// cursor model desynced from the terminal; every later partial repaint
+	// then lands on the wrong rows (a missing top border, a duplicated
+	// composer row, a status bar one row low) until a resize forces a full
+	// repaint. Appending them to the transcript keeps the renderer the only
+	// writer of the terminal.
+	m.appendStartupNotices(t.startupNotices)
 	// Job-completion notices are focus-aware: a focused root session gets
 	// the normal delivery turn (deliveryRequestMsg on the tea loop); a
 	// backgrounded one buffers an attributed condensed note that

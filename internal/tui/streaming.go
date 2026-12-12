@@ -488,6 +488,31 @@ func (m *Model) handleStreamToken(token string) {
 	m.bumpContextEstimate(token)
 }
 
+// appendStartupNotices writes the setup-phase banners (the restored session,
+// the selected model, missing-key warnings) into the transcript as system
+// lines, before the first render.
+//
+// This is the ONLY safe destination for them. The TUI paints an inline frame
+// exactly as tall as the terminal, so it owns every row of the screen: a line
+// written outside the frame — raw stderr, or tea.Println's managed
+// insert-above — either scrolls the frame's own rows into scrollback or (as
+// insert-above does with a full-height frame) writes over the frame's first
+// row while leaving the renderer's cursor model desynced. Either way the
+// screen is corrupt from then on, and only a resize (which repaints every row)
+// restores it. In the transcript the notices scroll, wrap and clear with the
+// rest of the conversation, and every cell of the screen stays the renderer's.
+//
+// Each notice is one transcript line (a multi-line value is split by the wrap
+// pipeline, so it cannot escape its rows).
+func (m *Model) appendStartupNotices(notices []string) {
+	for _, n := range notices {
+		if strings.TrimSpace(n) == "" {
+			continue
+		}
+		m.appendChatLine(SystemStyle.Render(n))
+	}
+}
+
 // renderStyledBlock renders multi-line text with style applied per line.
 // lipgloss pads every line (except the widest) with trailing spaces when a
 // multi-line string is rendered in a single call; those padding runs make

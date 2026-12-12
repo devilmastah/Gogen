@@ -247,6 +247,10 @@ func (m *Model) handleSubmitKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd, bool) 
 	if key.Matches(msg, m.keys.Submit) {
 		input := strings.TrimRight(m.textarea.Value(), "\n")
 		if strings.TrimSpace(input) == "" {
+			// Empty composer: with a message queued, Enter is the quick "send
+			// now" (the web's queued-bubble button) instead of the no-op it
+			// has always been here — see sendQueuedNowOnEmptySubmit.
+			m.sendQueuedNowOnEmptySubmit()
 			return m, nil, true
 		}
 
@@ -254,10 +258,12 @@ func (m *Model) handleSubmitKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd, bool) 
 		// still unwinding — see submitBusy): the composer is NOT locked —
 		// steering. Plain text is QUEUED (FIFO, delivered as the next user
 		// turn when the in-flight one ends); /queue opens the management
-		// modal; other commands are refused with a hint (they would rebind
-		// the session or rewrite history mid-turn). A running /compact also
-		// queues: the drain waits for it (drainDeliveries gates on both
-		// m.streaming and m.compacting).
+		// modal; the session commands that never rebind the busy agent run
+		// (see the /new and busyFocusCommand branches below); the rest are
+		// refused with a hint (they would rebind the session or rewrite
+		// history mid-turn). A running /compact also queues: the drain waits
+		// for it (drainDeliveries gates on both m.streaming and
+		// m.compacting).
 		if m.submitBusy() {
 			trimmed := strings.TrimSpace(input)
 			// History bookkeeping: queued text is typed input.
@@ -268,6 +274,39 @@ func (m *Model) handleSubmitKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd, bool) 
 				m.modal = ModalQueue
 				m.textarea.Reset()
 				return m, m.textarea.Focus(), true
+			}
+			// /new mid-turn: SPAWN a fresh live session instead of rebinding
+			// the streaming agent in place. cmdSession's /new path resets
+			// Messages on the agent the turn's goroutine is still appending to
+			// (that in-place rebind is what the refusal below guards against —
+			// see rebindBlockReason), but the spawn path is safe at any time
+			// (web: the sidebar's New button; TUI: n / /open). The busy
+			// session keeps its turn running under its own agent — and its
+			// queued steering items with it — and stays in the sessions panel,
+			// so switching back is a sidebar click or /switch away.
+			// Single-session hosts (no workspace to spawn through) keep the
+			// refusal.
+			if isNewSessionCommand(trimmed) && m.workspace != nil && m.lives != nil {
+				m.textarea.Reset()
+				cmd := m.openNewLiveSession("")
+				m.appendChatLine(SystemStyle.Render("Switch back with /switch or the sessions panel."))
+				return m, tea.Batch(cmd, m.textarea.Focus()), true
+			}
+			// Switching between live sessions mid-turn (web parity: the other
+			// pane stays focusable while one streams). busyFocusCommand admits
+			// only the commands that never rebind the busy agent — /switch,
+			// /open, and the resume family (a live target is FOCUSED, a saved
+			// one SPAWNED; only a non-current delete is allowed) — so the
+			// running turn keeps going in the background and its row in the
+			// sessions panel brings it back.
+			if m.busyFocusCommand(trimmed) {
+				if handled, quit, cmd := m.dispatchCommand(input); handled {
+					m.textarea.Reset()
+					if quit {
+						return m, cmd, true
+					}
+					return m, tea.Batch(cmd, m.textarea.Focus()), true
+				}
 			}
 			if isBusyCommand(trimmed) {
 				m.statusMsg = "Busy — commands wait for the idle state; Enter queues plain text."

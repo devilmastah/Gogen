@@ -261,8 +261,10 @@ func run() error {
 		return runWeb(ctx, a, cfg, restoredModel, webTokenStatePath(isGlobalMode, workingDir))
 	}
 
-	// Default: TUI mode. Notices go through the TUI's managed render path
-	// (tea.Println), never raw stderr — see tui.SetStartupNotices.
+	// Default: TUI mode. Notices are rendered INSIDE the TUI's frame as system
+	// transcript lines, never written to the terminal directly — the frame is
+	// terminal-height, so any line outside it corrupts the screen (see
+	// tui.SetStartupNotices).
 	runTUI(ctx, a, cfg, restoredModel, startupNotices)
 	return nil
 }

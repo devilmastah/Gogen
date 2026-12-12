@@ -473,6 +473,12 @@ func (m *Model) handleKeyMsg(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.statusMsg = ""
 	}
 	if m.matchesCopyChord(msg) {
+		// Text highlighted in the INPUT FIELD is what the user means when the
+		// composer holds a mouse selection (both selections can be on screen at
+		// once: the transcript's and the draft's).
+		if ok, cmd := m.copyComposerSelection(); ok {
+			return m, cmd
+		}
 		_, cmd := m.copySelection()
 		return m, cmd
 	}
@@ -690,10 +696,19 @@ func (m *Model) handleMouseMsg(msg tea.Msg) (tea.Model, tea.Cmd) {
 	// precedence over text selection; wheel events over the chat fall
 	// through to the viewport.
 	if ev, ok := normalizeMouseEvent(msg); ok {
-		// The models modal's chips/rows are clickable; consume before the
-		// panel and selection handlers (a click over the overlay must not
-		// start a text selection under it). No-op for every other modal.
-		if m.handleModelsModalMouse(ev) {
+		// A composer drag whose release never arrived (the modal opened, focus
+		// moved, the terminal dropped the event) is ended here rather than
+		// left latched: the release is forwarded below even under a modal,
+		// which is the same contract the transcript's in-flight drag follows.
+		if ev.kind == mouseRelease && m.composerDragging {
+			m.composerDragging = false
+			m.textarea.EndSelection()
+		}
+		// Pointer-aware modals (models picker, settings panel) consume their
+		// own events before the panel and selection handlers, so a click over
+		// the overlay never starts a text selection under it. No-op for every
+		// other modal.
+		if m.handleModalMouse(ev) {
 			return m, nil
 		}
 		// Any other modal paints an opaque overlay over the whole frame:
@@ -730,6 +745,13 @@ func (m *Model) handleMouseMsg(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if m.handleTocMouse(ev) {
 			return m, nil
+		}
+		// The input band is a text field: a press focuses the composer and
+		// places the caret, a drag selects the draft (composer_mouse.go).
+		// Handled before the transcript selection so the two never fight over
+		// a press, and it declines every row that belongs to the transcript.
+		if consumed, cmd := m.handleComposerMouse(ev); consumed {
+			return m, cmd
 		}
 		if m.handleMouseSelection(ev) {
 			return m, nil
