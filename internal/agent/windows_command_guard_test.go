@@ -17,6 +17,7 @@ func TestWindowsCommandRisk(t *testing.T) {
 		`powershell -c "rm build"`,
 		`cmd /d /c powershell.exe -ExecutionPolicy RemoteSigned -Command "Remove-Item out"`,
 		`cmd /c"del output.txt"`,
+		`cmd.exe //d //c del report.txt`,
 		`pwsh -c 'git restore .'`,
 		`rm notes.txt`,
 		`Get-ChildItem | Microsoft.PowerShell.Management\Remove-Item`,
@@ -39,7 +40,7 @@ func TestWindowsCommandRisk(t *testing.T) {
 		}
 	}
 	for _, command := range []string{
-		`cmd /d /c dir`, `powershell -NoProfile -Command 'Get-Location'`,
+		`cmd /d /c dir`, `cmd.exe //d //c dir`, `powershell -NoProfile -Command 'Get-Location'`,
 		`pwsh -c "Get-Help Remove-Item"`, `Get-ChildItem | Format-Table`,
 		`rg -c "del"`, `powershell -Command 'rg -e "rm file"'`,
 		`rg 'Remove-Item' .`, `rg "del" helpers`, `echo delete`, `dir /s`,
@@ -57,7 +58,7 @@ func TestWindowsCommandApprovalPolicy(t *testing.T) {
 		t.Skip("Windows executor policy")
 	}
 	e := NewExecutor(t.TempDir())
-	for _, cmd := range []string{`cmd.exe /c del report.txt`, `powershell -Command 'Remove-Item report.txt'`} {
+	for _, cmd := range []string{`cmd.exe /c del report.txt`, `cmd.exe //d //c del report.txt`, `powershell -Command 'Remove-Item report.txt'`} {
 		var blocked *CommandBlockedError
 		if err := e.enforceCommandGuard(context.Background(), cmd); !errors.As(err, &blocked) {
 			t.Fatalf("unattended command: %v", err)

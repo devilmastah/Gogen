@@ -13,7 +13,8 @@ const winCommandEnd = `(?:\.exe)?['"]?(?:[\s/;&|)}]|$)`
 const winPSLauncher = `(?:powershell|pwsh)(?:\.exe)?["']?[ \t]+(?:-(?:(?:executionpolicy|ep|windowstyle|version|inputformat|outputformat)[ \t]+\S+|noprofile|nop|nologo|nol|noninteractive|noni|noexit|sta|mta)[ \t]+)*`
 
 var (
-	winShellPrefix = regexp.MustCompile(winCommandStart + `(?:cmd(?:\.exe)?["']?[ \t]+(?:/[a-z:]+[ \t]+)*/[ck][ \t]*|` + winPSLauncher + `(?:-c(?:ommand)?[ \t]+)?)`)
+	// The guard sees Git Bash's doubled slashes before MSYS converts them.
+	winShellPrefix = regexp.MustCompile(winCommandStart + `(?:cmd(?:\.exe)?["']?[ \t]+(?://?[a-z:]+[ \t]+)*//?[ck][ \t]*|` + winPSLauncher + `(?:-c(?:ommand)?[ \t]+)?)`)
 	winPSEncoded   = regexp.MustCompile(winCommandStart + winPSLauncher + `-(?:e|ec|enc|encodedcommand)\b`)
 )
 

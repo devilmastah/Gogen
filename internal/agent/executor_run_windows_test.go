@@ -44,6 +44,9 @@ func TestWindowsCommandGuidance(t *testing.T) {
 		if !strings.Contains(hint, want) || !strings.Contains(hint, "OS: Windows") || !strings.Contains(hint, "cmd.exe") {
 			t.Errorf("native=%t: %q", native, hint)
 		}
+		if strings.Contains(hint, msysCmdPrefix) != native || !strings.Contains(hint, cmdPrefix) {
+			t.Errorf("wrong CMD guidance for native=%t: %q", native, hint)
+		}
 	}
 	if got := SystemPrompt("test"); strings.Count(got, commandEnvironment) != 1 || commandEnvironment == "" {
 		t.Fatalf("missing or duplicated shell guidance: %s", got)
@@ -67,7 +70,7 @@ func TestWindowsExplicitShells(t *testing.T) {
 			}
 			cmd := shell + ` -NoProfile -NonInteractive -Command 'Write-Output "windows-ok"'`
 			if shell == "cmd.exe" {
-				cmd = `cmd.exe /d /c echo windows-ok`
+				cmd = cmdPrefix + " echo windows-ok"
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
@@ -88,6 +91,35 @@ func TestWindowsShellNativePath(t *testing.T) {
 	out, err := exec.ExecuteCommand(context.Background(), "echo native-ok")
 	if err != nil || !strings.Contains(out, "native-ok") {
 		t.Fatalf("native sh: out=%q err=%v", out, err)
+	}
+}
+
+func TestWindowsNativeCMD(t *testing.T) {
+	if !nativeShellAvailable() {
+		t.Skip("no native sh on PATH")
+	}
+	// Use the native shell's own environment, not the parent terminal's.
+	// Cygwin and other non-MSYS shells don't rewrite CMD switches.
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	system, _ := exec.CommandContext(ctx, "sh", "-c", "uname -s").Output()
+	prefix := cmdPrefix
+	if strings.HasPrefix(string(system), "MSYS") || strings.HasPrefix(string(system), "MINGW") {
+		t.Setenv("MSYS2_ARG_CONV_EXCL", "")
+		// Even an empty MSYS_NO_PATHCONV disables conversion. Register
+		// cleanup with Setenv, then actually unset it for this test.
+		if _, ok := os.LookupEnv("MSYS_NO_PATHCONV"); ok {
+			t.Setenv("MSYS_NO_PATHCONV", "")
+			if err := os.Unsetenv("MSYS_NO_PATHCONV"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		prefix = msysCmdPrefix
+	}
+	t.Logf("native shell: %s, testing %s", strings.TrimSpace(string(system)), prefix)
+	out, err := NewExecutor(t.TempDir()).ExecuteCommand(ctx, prefix+" echo windows-ok")
+	if err != nil || strings.TrimSpace(out) != "windows-ok" {
+		t.Fatalf("output %q, err %v", out, err)
 	}
 }
 
@@ -164,12 +196,28 @@ func TestWindowsShellCommandNotFound(t *testing.T) {
 	}
 }
 
+func TestWindowsSleepDuration(t *testing.T) {
+	for arg, want := range map[string]time.Duration{
+		"0": 0, "0.25": 250 * time.Millisecond, "5s": 5 * time.Second,
+		"1m": time.Minute, ".5h": 30 * time.Minute,
+	} {
+		if got, ok := sleepDuration(arg); !ok || got != want {
+			t.Errorf("sleep %q: got %v, %t; want %v", arg, got, ok, want)
+		}
+	}
+	for _, arg := range []string{"", "s", "-1", "1ms", "1m1s", "1..5", "99999999999h"} {
+		if _, ok := sleepDuration(arg); ok {
+			t.Errorf("sleep %q should fail", arg)
+		}
+	}
+}
+
 func TestWindowsEmbeddedSleep(t *testing.T) {
 	forceInterpreter(t)
 	dir := t.TempDir()
 	t.Setenv("PATH", dir)
 	e := NewExecutor(dir)
-	out, err := e.ExecuteCommand(context.Background(), "sleep 0.01 && echo awake")
+	out, err := e.ExecuteCommand(context.Background(), "sleep 0.01 && sleep 0s && sleep 0m && echo awake")
 	if err != nil || strings.TrimSpace(out) != "awake" {
 		t.Fatalf("fractional sleep: output %q, err %v", out, err)
 	}

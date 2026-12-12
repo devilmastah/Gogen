@@ -721,11 +721,19 @@ of silence rather than 600s total.
 **Windows:** `execute_command` (foreground and background) uses `sh -c` when
 `sh` is on GoGen's `PATH`, otherwise an embedded POSIX-style shell. It does
 not inherit the editor's terminal profile. Shell syntax such as `&&` and pipes
-works, but Unix utilities may not be installed. The embedded shell supports
-`sleep` with numeric seconds when no executable is available. Use `cmd.exe /d /c dir`
-for CMD built-ins or `powershell.exe -NoProfile -NonInteractive -Command 'Get-Location'`
-for PowerShell (`pwsh.exe` if installed). Single quotes keep the outer shell
-from expanding PowerShell variables.
+works, but Unix utilities may not be installed. If `sleep` is missing, the
+embedded shell accepts one nonnegative duration in seconds (`sleep 0.5`) or
+with an `s`, `m` or `h` suffix (`sleep 5s`, `sleep 1m`).
+
+- **Git Bash/MSYS `sh`**: use `cmd.exe //d //c dir` for CMD built-ins.
+  With default MSYS path conversion, single-slash `/d` and `/c` become
+  drive paths instead of CMD switches.
+- **Embedded shell or `sh` without MSYS path conversion**: use
+  `cmd.exe /d /c dir`. Do not double the slashes here.
+- **PowerShell from either shell**: use
+  `powershell.exe -NoProfile -NonInteractive -Command 'Get-Location'`
+  (`pwsh.exe` if installed). Single quotes keep the outer shell from
+  expanding PowerShell variables.
 
 The optional Windows `terminal` tool starts `COMSPEC` (normally `cmd.exe`)
 unless a shell such as `powershell.exe` is requested. It uses pipes, not a

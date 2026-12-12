@@ -41,14 +41,21 @@ func nativeShellAvailable() bool {
 // definitions. Never include PATH contents or the user's directory names.
 var commandEnvironment = windowsCommandEnvironment(nativeShellAvailable())
 
+const (
+	cmdPrefix     = "cmd.exe /d /c"
+	msysCmdPrefix = "cmd.exe //d //c"
+)
+
 func windowsCommandEnvironment(native bool) string {
 	shell := "the embedded POSIX-style shell"
+	cmdHint := "For CMD built-ins use " + cmdPrefix + " dir."
 	if native {
 		shell = "sh -c from PATH"
+		cmdHint = "For CMD built-ins under Git Bash/MSYS use " + msysCmdPrefix + " dir to avoid path conversion; without MSYS conversion use " + cmdPrefix + " dir."
 	}
 	hint := "OS: Windows. execute_command uses " + shell + ", not the editor terminal. " +
 		"Prefer read_file, list_files and search_code; do not assume Unix utilities such as grep, sed or cat exist. " +
-		"Quote paths and use forward slashes. For CMD built-ins invoke cmd.exe /d /c explicitly."
+		"Quote paths and use forward slashes. " + cmdHint
 	for _, exe := range []string{"pwsh.exe", "powershell.exe"} {
 		if _, err := exec.LookPath(exe); err == nil {
 			return hint + " For PowerShell use " + exe + " -NoProfile -NonInteractive -Command 'Get-Location' (single-quote the script)."
@@ -273,9 +280,22 @@ func execHandler(ctx context.Context, args []string) error {
 	return nil
 }
 
+// Accept one nonnegative quantity, not signed or compound Go durations.
+func sleepDuration(arg string) (time.Duration, bool) {
+	unit := "s"
+	if n := len(arg); n > 0 && strings.ContainsRune("smh", rune(arg[n-1])) {
+		arg, unit = arg[:n-1], arg[n-1:]
+	}
+	if arg == "" || strings.Trim(arg, "0123456789.") != "" {
+		return 0, false
+	}
+	d, err := time.ParseDuration(arg + unit)
+	return d, err == nil
+}
+
 func embeddedSleep(ctx context.Context, args []string, stderr io.Writer) error {
-	if len(args) == 1 && strings.Trim(args[0], "0123456789.") == "" {
-		if d, err := time.ParseDuration(args[0] + "s"); err == nil {
+	if len(args) == 1 {
+		if d, ok := sleepDuration(args[0]); ok {
 			timer := time.NewTimer(d)
 			defer timer.Stop()
 			select {
@@ -286,7 +306,7 @@ func embeddedSleep(ctx context.Context, args []string, stderr io.Writer) error {
 			}
 		}
 	}
-	fmt.Fprintln(stderr, "sleep: expected a nonnegative number of seconds")
+	fmt.Fprintln(stderr, "sleep: expected a nonnegative number with optional s, m or h suffix")
 	return interp.ExitStatus(1)
 }
 
