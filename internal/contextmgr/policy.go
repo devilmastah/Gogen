@@ -152,7 +152,7 @@ func contextHint(s Settings, source string, reported int) string {
 	case s.CompactThreshold > 0 && int(float64(s.ContextLimit)*s.CompactThreshold) <= s.CompactReserveTokens:
 		return "The reserve consumes the compaction budget. Reduce it or raise the threshold."
 	case source == "fallback":
-		return "Window unknown. Using a provisional budget until the provider reports a limit."
+		return "Window unknown. Using a provisional budget until the provider reports a limit. If you know the serving window, set it in Context settings under Custom or Manual."
 	case source == "registry":
 		return "Model specification only. The running server may allocate a smaller window."
 	case s.MaxToolResultBytes == 0 || s.MaxToolResultBytes/4 >= s.ContextLimit-s.CompactReserveTokens:

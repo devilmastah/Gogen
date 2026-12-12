@@ -280,6 +280,9 @@ func FormatContextBrief(stats TurnContext) string {
 			pct = 100
 		}
 		line += fmt.Sprintf(" (%d%%)", pct)
+		if !snap.LimitResolved {
+			line += " · provisional"
+		}
 	}
 	if stats.CachedTokens > 0 {
 		line += fmt.Sprintf(" · %s cached", formatTokenCount(stats.CachedTokens))

@@ -596,6 +596,7 @@ function chatHtml(webview) {
     font-variant-numeric: tabular-nums;
     cursor: default;
   }
+  #ctx-provisional:not([hidden]) { display: block; font-size: 10px; }
   #ring {
     width: 13px;
     height: 13px;
@@ -786,7 +787,7 @@ function chatHtml(webview) {
       <button id="model" class="pill" type="button" disabled title="Choose a model"><span id="model-label">Choose a model</span></button>
       <span id="rate"></span>
       <span id="index-spin" hidden title="Updating the code index"></span>
-      <span id="ctx" title="Context usage"><i id="ring"></i><span id="ctx-label">—</span></span>
+      <span id="ctx" title="Context usage"><i id="ring"></i><span><span id="ctx-label">—</span><small id="ctx-provisional" hidden>provisional</small></span></span>
       <button id="think" class="icon" type="button" disabled hidden title="Thinking level">
         <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="currentColor" d="M8.1 1.8a5.7 5.7 0 1 0 6.1 7.2A4.5 4.5 0 0 1 8.1 1.8z"/></svg>
         <span id="think-label">Off</span>
@@ -854,6 +855,7 @@ function setIndexSpin(phase, line) {
   indexSpin.title = updating && line ? line : "Updating the code index";
 }
 const ctxLabel = document.getElementById("ctx-label");
+const ctxProvisional = document.getElementById("ctx-provisional");
 const ring = document.getElementById("ring");
 const condensedEl = document.getElementById("condensed");
 const menu = document.getElementById("menu");
@@ -1104,6 +1106,7 @@ function paintContext() {
   const row = catalog.find((m) => m && m.id === currentModel && (m.provider || "default") === currentProvider);
   const limit = data.contextLimit || data.provisionalLimit || row?.contextLimit || 0;
   const prefix = data.contextLimit ? "" : "~";
+  ctxProvisional.hidden = !!data.contextLimit || !data.provisionalLimit;
   let pct = 0;
   if (limit <= 0) {
     ctxLabel.textContent = "—";

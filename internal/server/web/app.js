@@ -661,7 +661,11 @@
             const used = (data && data.usedTokens) || 0;
             const limit = displayContextLimit(data);
             const provisional = !data?.contextLimit;
-            const limitLabel = (provisional ? '~' : '') + formatTokenCount(limit);
+            // A server-supplied working budget affects compaction. Distinguish
+            // it from a catalog-only estimate on older servers.
+            const limitLabel = provisional && data?.provisionalLimit
+                ? `${formatTokenCount(limit)} provisional`
+                : (provisional ? '~' : '') + formatTokenCount(limit);
             const limitDescription = (provisional ? 'provisional ' : '') + limit.toLocaleString();
             if (limit <= 0) {
                 // No window size known at all — nothing to render.
@@ -721,6 +725,7 @@
             if (!limit && !d.usedTokens) return hideContextTooltip();
             const lines = [];
             lines.push('── Context ──');
+            if (d.contextHint) lines.push(d.contextHint);
             if (d.usedTokens) lines.push(`Used: ${formatTokenCount(d.usedTokens)}`);
             else if (limit) lines.push('Used: — (nothing counted yet)');
             if (d.usageSource || d.usedSource) lines.push(`Usage source: ${d.usageSource || d.usedSource}`);

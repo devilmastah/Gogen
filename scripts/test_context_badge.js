@@ -142,15 +142,20 @@ async function main() {
   check('basic config does not erase usage', badge.textContent.includes('90%'));
 
   recv({ type: 'context', sessionId: 'A', usedTokens: 1024, provisionalLimit: 4096,
+    contextHint: 'Set the serving window in Custom or Manual.',
     contextSource: 'fallback', usageSource: 'estimate', reserveTokens: 512, compactAt: 3000 });
   recv({ type: 'models', models: [{ id: 'm1', current: true, contextLimit: 128000 }] });
   check('late model list does not replace a provisional budget', badge.textContent.includes('25%'));
+  check('provisional status is visible without hovering', badge.textContent.includes('provisional'));
   badge.dispatchEvent(new window.Event('focus'));
   check('tooltip explains the provisional budget', tooltip.textContent.includes('provisional')
+    && tooltip.textContent.includes('Custom or Manual')
     && tooltip.textContent.includes('Window source: fallback') && tooltip.textContent.includes('Usage source: estimate')
     && tooltip.textContent.includes('Response reserve: 512') && tooltip.textContent.includes('Compact at:'));
   recv({ type: 'context', sessionId: 'A', contextLimit: 16384, contextSource: 'runtime',
     usageSource: 'provider', reserveTokens: 0 });
+  check('confirmed window clears the label and hint', !badge.textContent.includes('provisional')
+    && !tooltip.textContent.includes('Custom or Manual'));
   check('empty resolved session refreshes source and explicit zero reserve on hover',
     tooltip.textContent.includes('Window source: runtime') && tooltip.textContent.includes('Usage source: provider')
     && tooltip.textContent.includes('Response reserve: 0') && !tooltip.textContent.includes('provisional'));

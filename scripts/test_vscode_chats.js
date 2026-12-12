@@ -102,7 +102,15 @@ async function main() {
     assert.equal(host.currentModelLabel(), "lab · test");
     assert.equal(el("model-label").textContent, "lab · test");
     assert.equal(el("ctx-label").textContent, "~25%");
+    assert.equal(el("ctx-provisional").hidden, true, "catalog alone is not a server budget");
     assert.match(el("ctx").title, /Est\. cost: \$4\.00/);
+    ws.receive("context", "A", { provisionalLimit: 4096, contextSource: "fallback",
+      contextHint: "Set the serving window in Custom or Manual." });
+    assert.equal(el("ctx-provisional").hidden, false);
+    assert.match(el("ctx").title, /Custom or Manual/);
+    ws.receive("context", "A", { contextLimit: 8192, contextSource: "runtime" });
+    assert.equal(el("ctx-provisional").hidden, true);
+    assert.doesNotMatch(el("ctx").title, /provisional|Custom or Manual/);
     ws.receive("config", "A", { ...config, modelProvider: "missing" });
     ws.receive("context", "A", { usedTokens: 500, totalPromptTokens: 1000000 });
     assert.equal(el("ctx-label").textContent, "—");

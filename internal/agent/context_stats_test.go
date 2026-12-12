@@ -195,6 +195,21 @@ func TestFormatContextBrief(t *testing.T) {
 	}
 }
 
+func TestProvisionalContextIndicator(t *testing.T) {
+	m := contextmgr.NewManager(nil, contextmgr.Settings{ContextManagement: "auto"})
+	stats := TurnContext{Snapshot: m.Snapshot(nil, nil)}
+	if !strings.Contains(FormatContextBrief(stats), "provisional") ||
+		!strings.Contains(FormatContextDetail(stats), "Custom or Manual") {
+		t.Fatalf("missing provisional window or override guidance: %s", FormatContextDetail(stats))
+	}
+	m.RestoreLimit(65536)
+	stats.Snapshot = m.Snapshot(nil, nil)
+	if strings.Contains(FormatContextBrief(stats), "provisional") ||
+		strings.Contains(FormatContextDetail(stats), "Custom or Manual") {
+		t.Fatal("provisional indicator or hint survived window resolution")
+	}
+}
+
 func TestFormatContextDetailWindowAndUsage(t *testing.T) {
 	out := FormatContextDetail(TurnContext{
 		PromptTokens:     900,
