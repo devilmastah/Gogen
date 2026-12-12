@@ -181,6 +181,18 @@ func parseYAMLFrontMatter(yamlText string) (FileConfig, error) {
 	if err := yaml.Unmarshal([]byte(yamlText), &cfg); err != nil {
 		return FileConfig{}, fmt.Errorf("invalid YAML front matter: %w", err)
 	}
+	mode, err := normalizeContextManagement(cfg.ContextManagement)
+	if err != nil {
+		return FileConfig{}, err
+	}
+	cfg.ContextManagement = mode
+	if cfg.ContextOverrides != nil {
+		pins, err := config.NormalizeContextOverrides(*cfg.ContextOverrides)
+		if err != nil {
+			return FileConfig{}, err
+		}
+		cfg.ContextOverrides = &pins
+	}
 	if err := validateMCPServers(cfg.MCPServers); err != nil {
 		return FileConfig{}, err
 	}
@@ -192,6 +204,16 @@ func parseYAMLFrontMatter(yamlText string) (FileConfig, error) {
 	}
 	cfg.applyLegacyKeyAliases()
 	return cfg, nil
+}
+
+func normalizeContextManagement(raw string) (string, error) {
+	mode := strings.ToLower(strings.TrimSpace(raw))
+	switch mode {
+	case "", config.ContextManagementAuto, config.ContextManagementCustom, config.ContextManagementManual:
+		return mode, nil
+	default:
+		return "", fmt.Errorf("context_management: unknown mode %q (want auto, custom or manual)", raw)
+	}
 }
 
 // applyLegacyKeyAliases maps pre-rename keys onto their current fields so

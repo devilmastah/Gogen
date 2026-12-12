@@ -87,8 +87,8 @@ func writeConfigFile(path string, body []byte, opts WriteOptions) error {
 // MaxToolResultBytes, CompactReserveTokens) deliberately have no omitempty:
 // their zero value is a real setting (auto-compaction off, no recent messages
 // kept, no truncation cap, no reserved tokens), so an explicit 0 must survive
-// regeneration. All other fields follow the file convention that an empty or
-// zero value means "use the default", so they may be omitted when empty.
+// regeneration. Write context_overrides even when empty: otherwise the
+// materialized budgets would look like hand-authored pins on the next load.
 // Options added by the runtime-config / feature-flag work additionally omit
 // their key when the value equals the built-in default (buildConfigYAML
 // normalizes them): a config file never bakes in a default.
@@ -97,6 +97,8 @@ type configYAML struct {
 	OpenAIModel               string  `yaml:"openai_model"`
 	OpenAIBaseURL             string  `yaml:"openai_base_url"`
 	WorkingDir                string  `yaml:"working_dir"`
+	ContextManagement         string  `yaml:"context_management"`
+	ContextOverrides          string  `yaml:"context_overrides"`
 	ContextLimit              int     `yaml:"context_limit"`
 	CompactThreshold          float64 `yaml:"compact_threshold"`
 	CompactKeepRecentMessages int     `yaml:"compact_keep_recent_messages"`
@@ -144,6 +146,7 @@ type configYAML struct {
 	CodeIndexChunkLines       int     `yaml:"code_index_chunk_lines,omitempty"`
 	// A pointer so an explicit 0 survives omitempty. Nil is the omitted default.
 	CodeIndexChunkOverlap *int `yaml:"code_index_chunk_overlap,omitempty"`
+	CodeIndexEmbedTokens  int  `yaml:"code_index_embed_tokens,omitempty"`
 	// Written only for an explicit off. On, empty, and unknown are omitted.
 	CodeIndexWatch string `yaml:"code_index_watch,omitempty"`
 	// Written only while rerank is on. Off, empty, and unknown are omitted.
@@ -217,7 +220,24 @@ func buildConfigYAML(cfg *config.Config, opts WriteOptions) (string, error) {
 	// the bounds is treated as the default instead of being written back raw.
 	normalized := *cfg
 	normalized.CodeIndexChunkLines, normalized.CodeIndexChunkOverlap = normalized.CodeIndexChunk()
+	normalized.CodeIndexEmbedTokens = normalized.CodeIndexEmbedTokenLimit()
 	writeSettings(&out, &normalized, &def, opts.IncludeSecrets)
+	mode, err := normalizeContextManagement(cfg.ContextManagement)
+	if err != nil {
+		return "", err
+	}
+	if mode == "" {
+		mode = config.ContextManagementManual
+	}
+	out.ContextManagement = mode
+	out.ContextOverrides, err = config.NormalizeContextOverrides(cfg.ContextOverrides)
+	if err != nil {
+		return "", err
+	}
+	// An explicit pin to today's default must survive a future default change.
+	if strings.Contains(","+out.ContextOverrides+",", ",smart_compact,") {
+		out.SmartCompact = cfg.SmartCompact
+	}
 	if !normalized.CodeIndexWatchEnabled() {
 		out.CodeIndexWatch = "off"
 	}

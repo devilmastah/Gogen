@@ -144,6 +144,7 @@ func codeIndexTarget(cfg config.Config) (codeindex.Identity, string, error) {
 	return codeindex.Identity{
 		Provider: name, BaseURL: base, Model: model,
 		ChunkLines: lines, ChunkOverlap: overlap,
+		EmbedTokens: cfg.CodeIndexEmbedTokenLimit(),
 	}, key, nil
 }
 

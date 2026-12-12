@@ -20,7 +20,10 @@ func TestCodeIndexSettings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"code_index:", "code_index_provider:", "code_index_model:", "code_index_chunk_lines:", "code_index_chunk_overlap:"} {
+	if def.CodeIndexEmbedTokenLimit() != 30720 {
+		t.Fatalf("default embed tokens = %d", def.CodeIndexEmbedTokenLimit())
+	}
+	for _, key := range []string{"code_index:", "code_index_provider:", "code_index_model:", "code_index_chunk_lines:", "code_index_chunk_overlap:", "code_index_embed_tokens:"} {
 		if strings.Contains(body, key) {
 			t.Fatalf("default config wrote %s:\n%s", key, body)
 		}
@@ -32,6 +35,7 @@ func TestCodeIndexSettings(t *testing.T) {
 	on.CodeIndexModel = "bge"
 	on.CodeIndexChunkLines = 32
 	on.CodeIndexChunkOverlap = 4
+	on.CodeIndexEmbedTokens = 4096
 	body, err = buildConfigYAML(&on, WriteOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -47,6 +51,9 @@ func TestCodeIndexSettings(t *testing.T) {
 	gotLines, gotOverlap := got.CodeIndexChunk()
 	if gotLines != 32 || gotOverlap != 4 {
 		t.Fatalf("chunk = %d/%d", gotLines, gotOverlap)
+	}
+	if got.CodeIndexEmbedTokenLimit() != 4096 {
+		t.Fatalf("embed tokens = %d", got.CodeIndexEmbedTokenLimit())
 	}
 
 	unknown := Merge(&ProjectFile{Config: FileConfig{CodeIndex: "maybe"}}, FlagOverrides{})

@@ -1,6 +1,7 @@
 package projectfile
 
 import (
+	"os"
 	"reflect"
 
 	"gogen/internal/config"
@@ -55,8 +56,8 @@ const (
 	// kIntKeepNegative: like kInt, but a negative file value is preserved
 	// (session_max_age_days -1 = keep sessions forever).
 	kIntKeepNegative
-	// The four settings with bespoke merge semantics; the merge function is
-	// named after the kind's setting.
+	// Settings with bespoke merge semantics.
+	kContextOverrides
 	kKeepRecent
 	kCommandIdleTimeout
 	kMCPServers
@@ -119,6 +120,8 @@ var settings = []setting{
 	{key: "openai_providers", cfg: "OpenAIProviders", file: "OpenAIProviders", writer: "OpenAIProviders", kind: kOpenAIProviders, writeSpecial: true},
 
 	// --- context management ----------------------------------------------
+	{key: "context_management", env: "GOGEN_CONTEXT_MANAGEMENT", cfg: "ContextManagement", file: "ContextManagement", writer: "ContextManagement", kind: kString},
+	{key: "context_overrides", env: "GOGEN_CONTEXT_OVERRIDES", cfg: "ContextOverrides", file: "ContextOverrides", writer: "ContextOverrides", kind: kContextOverrides},
 	{key: "context_limit", env: "GOGEN_CONTEXT_LIMIT", cfg: "ContextLimit", file: "ContextLimit", writer: "ContextLimit", kind: kInt},
 	{key: "compact_threshold", env: "GOGEN_COMPACT_THRESHOLD", cfg: "CompactThreshold", file: "CompactThreshold", writer: "CompactThreshold", kind: kFloatPtr},
 	{key: "compact_keep_recent_messages", cfg: "CompactKeepRecentMessages", file: "CompactKeepRecentMessages", writer: "CompactKeepRecentMessages", kind: kKeepRecent},
@@ -201,6 +204,7 @@ var settings = []setting{
 	{key: "code_index_model", env: "GOGEN_CODE_INDEX_MODEL", cfg: "CodeIndexModel", file: "CodeIndexModel", writer: "CodeIndexModel", kind: kString, omitDefault: true},
 	{key: "code_index_chunk_lines", env: "GOGEN_CODE_INDEX_CHUNK_LINES", cfg: "CodeIndexChunkLines", file: "CodeIndexChunkLines", writer: "CodeIndexChunkLines", kind: kInt, omitDefault: true},
 	{key: "code_index_chunk_overlap", env: "GOGEN_CODE_INDEX_CHUNK_OVERLAP", cfg: "CodeIndexChunkOverlap", file: "CodeIndexChunkOverlap", writer: "CodeIndexChunkOverlap", kind: kIntPtr, omitDefault: true},
+	{key: "code_index_embed_tokens", env: "GOGEN_CODE_INDEX_EMBED_TOKENS", cfg: "CodeIndexEmbedTokens", file: "CodeIndexEmbedTokens", writer: "CodeIndexEmbedTokens", kind: kInt, omitDefault: true},
 	{key: "code_index_watch", env: "GOGEN_CODE_INDEX_WATCH", cfg: "CodeIndexWatch", file: "CodeIndexWatch", writer: "CodeIndexWatch", kind: kString, writeSpecial: true},
 	{key: "code_index_rerank", env: "GOGEN_CODE_INDEX_RERANK", cfg: "CodeIndexRerank", file: "CodeIndexRerank", writer: "CodeIndexRerank", kind: kString, writeSpecial: true},
 	{key: "code_index_rerank_provider", env: "GOGEN_CODE_INDEX_RERANK_PROVIDER", cfg: "CodeIndexRerankProvider", file: "CodeIndexRerankProvider", writer: "CodeIndexRerankProvider", kind: kString, omitDefault: true},
@@ -267,6 +271,7 @@ var settingsNotInFiles = []string{"HostMCPServers", "ProjectFilePath", "ProjectG
 // env > file > default precedence (CLI flags are applied by Merge afterwards,
 // since they are not file settings).
 func applySettings(cfg *config.Config, file *FileConfig, def *config.Config) {
+	overrides := file.ContextOverrides
 	cv := reflect.ValueOf(cfg).Elem()
 	fv := reflect.ValueOf(file).Elem()
 	dv := reflect.ValueOf(def).Elem()
@@ -275,6 +280,12 @@ func applySettings(cfg *config.Config, file *FileConfig, def *config.Config) {
 			continue
 		}
 		switch s.kind {
+		case kContextOverrides:
+			// Preserve an explicit empty value until the mode is known.
+			if raw, ok := os.LookupEnv(s.env); ok {
+				overrides = &raw
+			}
+			continue
 		case kKeepRecent:
 			cfg.CompactKeepRecentMessages = mergeCompactKeepRecentMessages(*file, def.CompactKeepRecentMessages)
 			continue
@@ -313,6 +324,7 @@ func applySettings(cfg *config.Config, file *FileConfig, def *config.Config) {
 			panic("projectfile: setting " + s.key + " has an unhandled kind")
 		}
 	}
+	mergeContextSettings(cfg, file, overrides, def.ContextManagement)
 }
 
 // intPtrValue reads a *int FileConfig field as a nil-able value.

@@ -2,11 +2,14 @@ package config
 
 import (
 	"encoding/json"
+	"fmt"
 	"log"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
+	"gogen/internal/codeindex"
 	"gogen/internal/onoff"
 )
 
@@ -39,12 +42,15 @@ const (
 	// before the next tool runs, and stops a thinking stream while there is
 	// still room to summarize.
 	DefaultSmartCompact = "off"
-	// DefaultContextMode is the context_mode default: the system prompt's
-	// context advice and the compaction layout as they always were.
+	// New configurations adapt to the model. A missing mode in an existing
+	// project is handled separately by projectfile.Merge.
+	ContextManagementAuto    = "auto"
+	ContextManagementCustom  = "custom"
+	ContextManagementManual  = "manual"
+	DefaultContextManagement = ContextManagementAuto
+	// DefaultContextMode uses a single summary.
 	DefaultContextMode = "default"
-	// ContextModeDeepDive is the context_mode for long-running tasks: the
-	// prompt says compaction is automatic, and compaction keeps the current
-	// request verbatim between two summaries.
+	// ContextModeDeepDive keeps the current task between two summaries.
 	ContextModeDeepDive = "deep_dive"
 	// DefaultCommandIdleTimeoutSecs is the maximum time a foreground
 	// execute_command may run without producing any output before it is
@@ -242,6 +248,67 @@ type OpenAIProviderConfig struct {
 	ModelOverrides map[string]ModelOverride `json:"modelOverrides,omitempty" yaml:"model_overrides,omitempty"`
 }
 
+// NormalizeContextOverrides validates Custom's pin list and returns unique
+// YAML keys in settings order. A positive context_limit is its own pin.
+func NormalizeContextOverrides(s string) (string, error) {
+	if strings.TrimSpace(s) == "" {
+		return "", nil
+	}
+	keys := [...]string{
+		"compact_threshold", "compact_keep_recent_messages", "max_tool_result_bytes",
+		"compact_reserve_tokens", "smart_compact",
+	}
+	var pinned [len(keys)]bool
+	for raw := range strings.SplitSeq(s, ",") {
+		key := strings.ToLower(strings.TrimSpace(raw))
+		i := slices.Index(keys[:], key)
+		if i < 0 {
+			return "", fmt.Errorf("context_overrides: unknown key %q", key)
+		}
+		pinned[i] = true
+	}
+	var out []string
+	for i, key := range keys {
+		if pinned[i] {
+			out = append(out, key)
+		}
+	}
+	return strings.Join(out, ","), nil
+}
+
+// HasContextOverride reports whether Custom's pin list includes key.
+func (c *Config) HasContextOverride(key string) bool {
+	if c == nil {
+		return false
+	}
+	for raw := range strings.SplitSeq(c.ContextOverrides, ",") {
+		if strings.EqualFold(strings.TrimSpace(raw), key) {
+			return true
+		}
+	}
+	return false
+}
+
+// ToolOutputCap is the shared executor bound for foreground command output.
+// Auto and Custom without a max_tool_result_bytes pin use the default so an
+// inactive manual number cannot truncate before a session applies its own
+// adaptive budget. Manual and a Custom pin pass the configured value through
+// (including 0 = unbounded).
+func (c *Config) ToolOutputCap() int {
+	if c == nil {
+		return DefaultMaxToolResultBytes
+	}
+	// Missing/unknown mode is Manual: older project files predate the setting
+	// and must keep their configured byte cap. New configs are seeded Auto by
+	// Defaults / projectfile.Merge separately.
+	mode := strings.ToLower(strings.TrimSpace(c.ContextManagement))
+	if mode == ContextManagementAuto ||
+		(mode == ContextManagementCustom && !c.HasContextOverride("max_tool_result_bytes")) {
+		return DefaultMaxToolResultBytes
+	}
+	return c.MaxToolResultBytes
+}
+
 type Config struct {
 	OpenAIKey   string
 	OpenAIModel string
@@ -252,6 +319,11 @@ type Config struct {
 	OpenAIAPI  string
 	WorkingDir string
 
+	// Store user settings, never detected limits or adaptive budgets. In
+	// Custom, ContextOverrides pins the listed fields (even at zero), and
+	// ContextLimit > 0 independently pins the window. Zero means detect.
+	ContextManagement         string
+	ContextOverrides          string
 	ContextLimit              int
 	CompactThreshold          float64
 	CompactKeepRecentMessages int
@@ -270,10 +342,8 @@ type Config struct {
 	// CompactThreshold 0 wins: the mid-think cut still happens, but nothing
 	// is summarized and the cut ends the turn with a note.
 	SmartCompact string
-	// ContextMode is "default" or "deep_dive". deep_dive tells the model that
-	// history is compacted automatically (only while compact_threshold > 0)
-	// and makes compaction keep the latest user request verbatim between a
-	// summary of what came before it and a summary of the work since.
+	// ContextMode is "default" or "deep_dive". Deep dive keeps the latest
+	// substantive request verbatim between session and progress summaries.
 	ContextMode string
 
 	CommandSafetyMode string // blocklist, allowlist, off
@@ -483,6 +553,11 @@ type Config struct {
 	// Defaults are 40 and 5. NormalizeCodeIndexChunk is the one bounds check.
 	CodeIndexChunkLines   int
 	CodeIndexChunkOverlap int
+	// CodeIndexEmbedTokens is the most estimated tokens in one embeddings
+	// request. One byte counts as one token. Zero and any value outside
+	// 256–1048576 become codeindex.DefaultEmbedTokens. CodeIndexEmbedTokenLimit
+	// is the one bounds check.
+	CodeIndexEmbedTokens int
 	// CodeIndexWatch refreshes an existing index after a file change.
 	// Empty or unknown is on. The only value that stops the watch is an
 	// explicit off. The watch runs only while CodeIndex is on and an
@@ -547,6 +622,7 @@ func Defaults() Config {
 		OpenAIModel:               "",
 		OpenAIURL:                 "",
 		WorkingDir:                ".",
+		ContextManagement:         DefaultContextManagement,
 		ContextLimit:              0,
 		CompactThreshold:          DefaultCompactThreshold,
 		CompactKeepRecentMessages: DefaultCompactKeepRecentMessages,
@@ -599,6 +675,7 @@ func Defaults() Config {
 		CodeIndex:                 "off",
 		CodeIndexChunkLines:       40,
 		CodeIndexChunkOverlap:     5,
+		CodeIndexEmbedTokens:      codeindex.DefaultEmbedTokens,
 		JobNotices:                "off",
 		JoinQueued:                "off",
 		Automations:               "off",
@@ -836,6 +913,16 @@ func NormalizeCodeIndexChunk(lines, overlap int) (int, int) {
 		}
 	}
 	return lines, overlap
+}
+
+// CodeIndexEmbedTokenLimit is the embeddings request budget. Zero and any
+// value outside 256–1048576 become the default.
+func (c *Config) CodeIndexEmbedTokenLimit() int {
+	n := 0
+	if c != nil {
+		n = c.CodeIndexEmbedTokens
+	}
+	return codeindex.EmbedTokenLimit(n)
 }
 
 // CodeIndexChunk returns the normalized chunk size and overlap.

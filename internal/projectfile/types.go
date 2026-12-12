@@ -38,7 +38,7 @@ type ModelOverrideEntry struct {
 // FileConfig holds parsed YAML front matter keys.
 //
 // Field convention: fields whose zero value is meaningful (a real setting
-// distinct from "absent") are pointers (*int, *float64); nil means the key
+// distinct from "absent") are pointers; nil means the key
 // was not present in the file, so an explicit 0 is preserved through merge.
 // All other fields are plain values where the zero value means "use the
 // default" (0, "", false).
@@ -48,6 +48,8 @@ type FileConfig struct {
 	OpenAIBaseURL             string                `yaml:"openai_base_url"`
 	OpenAIAPI                 string                `yaml:"openai_api"`
 	WorkingDir                string                `yaml:"working_dir"`
+	ContextManagement         string                `yaml:"context_management"`
+	ContextOverrides          *string               `yaml:"context_overrides"` // nil = infer in Custom; "" = no budget pins
 	ContextLimit              int                   `yaml:"context_limit"`
 	CompactThreshold          *float64              `yaml:"compact_threshold"`            // 0 = auto-compaction disabled
 	CompactKeepRecentMessages *int                  `yaml:"compact_keep_recent_messages"` // 0 = keep no recent messages on compaction
@@ -116,6 +118,7 @@ type FileConfig struct {
 	CodeIndexModel            string                `yaml:"code_index_model"`
 	CodeIndexChunkLines       int                   `yaml:"code_index_chunk_lines"`
 	CodeIndexChunkOverlap     *int                  `yaml:"code_index_chunk_overlap"`
+	CodeIndexEmbedTokens      int                   `yaml:"code_index_embed_tokens"`
 	CodeIndexWatch            string                `yaml:"code_index_watch"`
 	CodeIndexRerank           string                `yaml:"code_index_rerank"`
 	CodeIndexRerankProvider   string                `yaml:"code_index_rerank_provider"`

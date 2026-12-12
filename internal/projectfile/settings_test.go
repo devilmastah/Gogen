@@ -317,7 +317,12 @@ func distinctValue(t *testing.T, cfg config.Config, s setting, mode int) string 
 	t.Helper()
 	cur := reflect.ValueOf(cfg).FieldByName(s.cfg)
 	switch s.kind {
+	case kContextOverrides:
+		return "compact_threshold"
 	case kString:
+		if s.key == "context_management" {
+			return "custom"
+		}
 		// code_index_watch omits every value except an explicit off, so the
 		// generic round trip has to use that one persisted spelling.
 		if s.key == "code_index_watch" {
@@ -357,7 +362,7 @@ func requireSettingValue(t *testing.T, cfg *config.Config, s setting, want, wher
 	got := reflect.ValueOf(cfg).Elem().FieldByName(s.cfg)
 	var gotStr string
 	switch s.kind {
-	case kString:
+	case kString, kContextOverrides:
 		gotStr = got.String()
 	case kInt, kIntPtr, kIntKeepNegative, kKeepRecent, kCommandIdleTimeout:
 		gotStr = strconv.Itoa(int(got.Int()))
@@ -382,6 +387,8 @@ func setSettingValueViaFile(t *testing.T, s setting, value string) *config.Confi
 	file := FileConfig{}
 	fv := reflect.ValueOf(&file).Elem().FieldByName(s.file)
 	switch s.kind {
+	case kContextOverrides:
+		fv.Set(reflect.ValueOf(&value))
 	case kString:
 		fv.SetString(value)
 	case kInt, kIntKeepNegative, kKeepRecent, kCommandIdleTimeout:
@@ -417,7 +424,7 @@ func setSettingValue(t *testing.T, cfg *config.Config, s setting) *config.Config
 	value := distinctValue(t, *cfg, s, viaFile)
 	dst := reflect.ValueOf(cfg).Elem().FieldByName(s.cfg)
 	switch s.kind {
-	case kString:
+	case kString, kContextOverrides:
 		dst.SetString(value)
 	case kInt, kIntPtr, kIntKeepNegative, kKeepRecent, kCommandIdleTimeout:
 		n, err := strconv.Atoi(value)

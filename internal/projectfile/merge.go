@@ -20,6 +20,11 @@ func Merge(pf *ProjectFile, flags FlagOverrides) *config.Config {
 	if pf != nil {
 		file = pf.Config
 	}
+	// A guidelines-only project isn't a configuration. Old configurations
+	// (including env-only budgets) must keep using their static settings.
+	if (pf != nil && pf.HasConfig) || file.ContextLimit != 0 || envSet("GOGEN_CONTEXT_LIMIT") || contextPins(&file) != "" {
+		def.ContextManagement = config.ContextManagementManual
+	}
 
 	cfg := &config.Config{}
 	// One loop over the settings table (settings.go) instead of one literal
@@ -50,6 +55,56 @@ func Merge(pf *ProjectFile, flags FlagOverrides) *config.Config {
 	}
 
 	return cfg
+}
+
+func envSet(key string) bool {
+	_, ok := os.LookupEnv(key)
+	return ok
+}
+
+// contextPins inspects the inputs, not the merged values. A zero or a value
+// equal to the current default can be just as deliberate as any other value.
+func contextPins(file *FileConfig) string {
+	var keys []string
+	add := func(key string, present bool) {
+		if present || envSet("GOGEN_"+strings.ToUpper(key)) {
+			keys = append(keys, key)
+		}
+	}
+	add("compact_threshold", file.CompactThreshold != nil)
+	add("compact_keep_recent_messages", file.CompactKeepRecentMessages != nil || envSet("GOGEN_KEEP_RECENT_MESSAGES"))
+	add("max_tool_result_bytes", file.MaxToolResultBytes != nil)
+	add("compact_reserve_tokens", file.CompactReserveTokens != nil)
+	add("smart_compact", file.SmartCompact != "")
+	return strings.Join(keys, ",")
+}
+
+func mergeContextSettings(cfg *config.Config, file *FileConfig, overrides *string, fallback string) {
+	mode, err := normalizeContextManagement(cfg.ContextManagement)
+	if err != nil {
+		log.Printf("warning: %v; ignoring GOGEN_CONTEXT_MANAGEMENT", err)
+		mode = file.ContextManagement
+	}
+	if mode == "" {
+		mode = fallback
+	}
+	cfg.ContextManagement = mode
+
+	if overrides != nil {
+		pins, err := config.NormalizeContextOverrides(*overrides)
+		if err == nil {
+			cfg.ContextOverrides = pins
+			return
+		}
+		log.Printf("warning: %v; ignoring GOGEN_CONTEXT_OVERRIDES", err)
+		if file.ContextOverrides != nil {
+			cfg.ContextOverrides = *file.ContextOverrides
+			return
+		}
+	}
+	if mode == config.ContextManagementCustom {
+		cfg.ContextOverrides = contextPins(file)
+	}
 }
 
 func mergeMCPServers(file FileConfig) []config.MCPServerConfig {
